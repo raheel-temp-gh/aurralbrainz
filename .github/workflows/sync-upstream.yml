@@ -1,0 +1,84 @@
+name: Sync upstream
+
+on:
+  schedule:
+    - cron: "23 5 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sync-upstream
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Trial-merge upstream main into sync/upstream
+        id: merge
+        env:
+          SYNC_PAT: ${{ secrets.SYNC_PAT }}
+          GH_TOKEN: ${{ secrets.SYNC_PAT }}
+        run: |
+          set -euo pipefail
+          git remote add upstream https://github.com/lklynet/aurralbrainz.git
+          git fetch --no-tags upstream main
+          upstream_sha=$(git rev-parse upstream/main)
+          echo "upstream=${upstream_sha}" >> "$GITHUB_OUTPUT"
+          if git merge-base --is-ancestor upstream/main HEAD; then
+            echo "main already contains upstream/main (${upstream_sha})"
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          git config user.name "aurralbrainz-sync"
+          git config user.email "aurralbrainz-sync@users.noreply.github.com"
+          git checkout -B sync/upstream origin/main
+          if ! git merge --no-ff --no-edit upstream/main; then
+            conflicted=$(git diff --name-only --diff-filter=U | tr '\n' ' ')
+            git merge --abort
+            gh issue create \
+              --repo "${GITHUB_REPOSITORY}" \
+              --title "Upstream sync conflict: ${upstream_sha:0:10}" \
+              --body "Merging lklynet/aurralbrainz main (${upstream_sha}) into this fork conflicted in: ${conflicted}
+
+          Resolve locally:
+            git fetch origin && git checkout main && git pull
+            git fetch upstream main && git merge upstream/main
+            # resolve conflicts, commit the merge
+            git push origin main
+
+          Nothing was force-merged." || true
+            echo "::error::upstream merge conflicts: ${conflicted}"
+            exit 1
+          fi
+          git push --force "https://x-access-token:${SYNC_PAT}@github.com/${GITHUB_REPOSITORY}.git" HEAD:refs/heads/sync/upstream
+          echo "changed=true" >> "$GITHUB_OUTPUT"
+
+      - name: Open or update the sync PR
+        if: steps.merge.outputs.changed == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.SYNC_PAT }}
+        run: |
+          set -euo pipefail
+          sha="${{ steps.merge.outputs.upstream }}"
+          existing=$(gh pr list --repo "${GITHUB_REPOSITORY}" --base main --head sync/upstream --state open --json number --jq '.[0].number // empty')
+          if [ -n "$existing" ]; then
+            echo "PR #${existing} already open; branch updated"
+          else
+            gh pr create \
+              --repo "${GITHUB_REPOSITORY}" \
+              --base main \
+              --head sync/upstream \
+              --title "Merge upstream ${sha:0:10}" \
+              --body "Automated trial merge of lklynet/aurralbrainz main (${sha}) into fork main.
+
+          This PR is the gate: CI runs on it, and it must be merged with a **merge commit** (not squash or rebase) so future syncs stay clean. If it sits open, review the fork diff and merge deliberately."
+          fi

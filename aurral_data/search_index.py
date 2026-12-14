@@ -13,7 +13,9 @@ from songs import songs
 
 root = Path(os.environ.get("DATA_DIR", Path(__file__).resolve().parent))
 work = Path(os.environ.get("WORK", root / "work"))
-TRACK_MIN_LISTENERS = int(os.environ.get("TRACK_MIN_LISTENERS", "25"))
+# 0 indexes every recording; raise it to trade track-search recall for a smaller
+# tracks.sqlite and a faster build (the query scans and FTS row count grow with it).
+TRACK_MIN_LISTENERS = int(os.environ.get("TRACK_MIN_LISTENERS", "0"))
 MAX_ALIASES = 20
 MAX_GENRES = 8
 NON_ALNUM_RE = re.compile(r"[^\w]+|_", re.UNICODE)
@@ -676,6 +678,12 @@ def main() -> None:
     if target in ("all", "labels"):
         build_labels_db(con, out_dir / "labels.sqlite")
     con.close()
+    supplementary_db = os.environ.get("SUPPLEMENTARY_DB")
+    if target == "all" and supplementary_db and Path(supplementary_db).exists():
+        from supplementary import apply_to_origin_dir
+
+        counts = apply_to_origin_dir(supplementary_db, out_dir)
+        log(f"search/supplementary: applied {counts}")
 
 
 if __name__ == "__main__":

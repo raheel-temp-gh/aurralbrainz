@@ -145,6 +145,14 @@ In Aurral, open Settings, search for **Metadata**, and enter your hostname in **
 - **Retries.** The systemd unit restarts a failed run up to three times, five minutes apart. A held bulk limit (exit 3) does not restart.
 - **Staleness watchdog.** `deploy/watch.sh` reads `_meta/status.json` and alerts via Gotify when the last good run is more than 30 hours old. Run it on a different host than the build server with `STATUS_URL`, `GOTIFY_URL`, and `GOTIFY_TOKEN` in `/etc/aurral-data-watch.env` and `aurral-data-watch.timer` enabled.
 
+## Fork extension: multi-source catalogue and listener floor
+
+This fork is documented in [`FORK.md`](FORK.md). In short: `TRACK_MIN_LISTENERS` defaults to
+`0` and is configurable via the environment, `aurral_data/supplementary.py` adds keyless Deezer
+and iTunes Search catalogue entries with deterministic synthetic IDs, and the origin can run in
+hybrid mode (`UPSTREAM_BASE_URL=...`) to merge those entries into upstream results on a host too
+small for the full MusicBrainz mirror build. The HTTP API stays 100% compatible with upstream.
+
 ## Credits
 
 The MusicBrainz SQL comes from the Lidarr metadata server by way of [blampe/hearring-aid](https://github.com/blampe/hearring-aid) and [statichum/brainzmash-hearring-aid](https://github.com/statichum/brainzmash-hearring-aid). The data comes from [MusicBrainz](https://musicbrainz.org) and [ListenBrainz](https://listenbrainz.org) under their licenses. If AurralBrainz is useful to you, consider [supporting MetaBrainz](https://metabrainz.org/donate).

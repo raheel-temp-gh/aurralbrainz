@@ -1,6 +1,7 @@
 import { hash } from "node:crypto";
 import { existsSync } from "node:fs";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
+import { createHybridHandler } from "./hybrid.ts";
 import { join } from "node:path";
 import { DatabaseSync, type SQLOutputValue } from "node:sqlite";
 import { gunzipSync, inflateRawSync } from "node:zlib";
@@ -1293,18 +1294,38 @@ if (import.meta.url === `file://${process.argv[1]}`) {
   const port = Number.parseInt(process.env.PORT ?? "8081", 10);
   const rateLimitPerMin = Number.parseInt(process.env.RATE_LIMIT_PER_MIN ?? "60", 10);
 
-  let stores = openStores(dataDir);
-  const server = createServer(createHandler(() => stores, { rateLimitPerMin }));
+  const upstreamBaseUrl = process.env.UPSTREAM_BASE_URL?.trim();
+  const supplementaryPath = process.env.SUPPLEMENTARY_DB?.trim() || join(dataDir, "supplementary.sqlite");
+  let stores: Stores | null = null;
+  const handler = upstreamBaseUrl
+    ? createHybridHandler({
+        upstreamBaseUrl,
+        supplementaryPath,
+        fallbackEnabled: process.env.FALLBACK_ENABLED !== "0",
+        rateLimitPerMin: Number.parseInt(process.env.RATE_LIMIT_PER_MIN ?? "600", 10),
+      })
+    : createHandler(
+        () => {
+          stores ??= openStores(dataDir);
+          return stores;
+        },
+        { rateLimitPerMin },
+      );
+  const server = createServer(handler);
   server.keepAliveTimeout = 65_000;
   server.headersTimeout = 70_000;
 
   process.on("SIGHUP", () => {
+    if (upstreamBaseUrl) {
+      console.log("hybrid mode: restart the process to reload");
+      return;
+    }
     try {
       const next = openStores(dataDir);
       const prev = stores;
       stores = next;
-      prev.close();
       console.log("reloaded sqlite stores");
+      prev?.close();
     } catch (error) {
       console.error("failed to reload sqlite stores:", error);
     }
@@ -1312,7 +1333,7 @@ if (import.meta.url === `file://${process.argv[1]}`) {
 
   const shutdown = () => {
     server.close(() => {
-      stores.close();
+      stores?.close();
       process.exit(0);
     });
   };
