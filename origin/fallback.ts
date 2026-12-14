@@ -11,7 +11,10 @@ import {
   itunesRecordingId,
   normalizeText,
   queryTokens,
+  storeSupplementaryAlbum,
   storeSupplementaryEntry,
+  type AlbumTrackInput,
+  type ResolvedAlbum,
   type SupplementaryEntry,
   type SupplementaryKind,
 } from "./supplementary.ts";
@@ -21,12 +24,17 @@ const ITUNES_API = "https://itunes.apple.com/search";
 const MUSICBRAINZ_API = "https://musicbrainz.org/ws/2";
 const USER_AGENT = process.env.SUPPLEMENTARY_UA || "AurralBrainzFork/0.1 (https://github.com/raheel-temp-gh/aurralbrainz)";
 const REQUEST_TIMEOUT_MS = Number.parseInt(process.env.FALLBACK_TIMEOUT_MS || "6000", 10);
+const POLITE_DELAY_MS = Number.parseInt(process.env.API_MIN_INTERVAL_MS || "150", 10);
 const MAX_CANDIDATES = 2;
 let lastMbCall = 0;
+let lastRequestAt = 0;
 
 async function requestJson(url: string, tries = 2): Promise<unknown> {
   let lastError: unknown = null;
   for (let attempt = 0; attempt < tries; attempt += 1) {
+    const wait = POLITE_DELAY_MS - (Date.now() - lastRequestAt);
+    if (wait > 0) await new Promise((resolve) => setTimeout(resolve, wait));
+    lastRequestAt = Date.now();
     try {
       const response = await fetch(url, {
         headers: { "User-Agent": USER_AGENT, Accept: "application/json" },
@@ -269,6 +277,206 @@ async function musicbrainzGet(path: string, params: Record<string, string>): Pro
   }
 }
 
+function queryMatchesText(text: string, query: string): boolean {
+  const tokens = queryTokens(query);
+  if (tokens.length === 0) return false;
+  const normalized = normalizeText(text);
+  const words = normalized.split(" ").filter(Boolean);
+  const compact = words.join("");
+  for (const token of tokens) {
+    if (words.some((word) => word.startsWith(token))) continue;
+    if (token.length > 2 && compact.includes(token)) continue;
+    return false;
+  }
+  return true;
+}
+
+function scoreAlbumMatch(title: string, artist: string, query: string): number {
+  const titleN = normalizeText(title);
+  const artistN = normalizeText(artist);
+  const queryN = normalizeText(query);
+  let score = 0;
+  if (titleN === queryN) score += 20;
+  else if (titleN.startsWith(queryN)) score += 10;
+  else if (queryN && titleN.includes(queryN)) score += 6;
+  if (artistN && queryN && queryN.includes(artistN)) score += 4;
+  return score;
+}
+
+export async function resolveDeezerAlbum(albumId: number | string): Promise<ResolvedAlbum> {
+  const album = asRecord(await requestJson(`${DEEZER_API}/album/${albumId}`));
+  let rawTracks: Record<string, unknown>[] = [];
+  try {
+    let nextUrl: string | null = `${DEEZER_API}/album/${albumId}/tracks?limit=100`;
+    for (let page = 0; page < 10 && nextUrl; page += 1) {
+      const payload = asRecord(await requestJson(nextUrl));
+      const data = Array.isArray(payload.data) ? (payload.data as Record<string, unknown>[]) : [];
+      rawTracks.push(...data);
+      nextUrl = asString(payload.next) || null;
+      if (data.length === 0) break;
+    }
+  } catch {
+    rawTracks = [];
+  }
+  if (rawTracks.length === 0) {
+    const embedded = asRecord(album.tracks);
+    rawTracks = Array.isArray(embedded.data) ? (embedded.data as Record<string, unknown>[]) : [];
+  }
+  const artist = asRecord(album.artist);
+  const albumArtistId = asNumber(artist.id);
+  const albumArtistName = asString(artist.name);
+  const genresObj = asRecord(album.genres);
+  const genres = Array.isArray(genresObj.data) ? (genresObj.data as Record<string, unknown>[]) : [];
+  const cover =
+    asString(album.cover_xl) || asString(album.cover_big) || asString(album.cover_medium) || asString(album.cover) || null;
+  const tracks: AlbumTrackInput[] = [];
+  rawTracks.forEach((item, index) => {
+    const trackId = asNumber(item.id);
+    if (!trackId) return;
+    const trackArtist = Object.keys(asRecord(item.artist)).length > 0 ? asRecord(item.artist) : artist;
+    tracks.push({
+      trackId,
+      title: asString(item.title) || asString(item.title_short),
+      artistId: asNumber(trackArtist.id),
+      artistName: asString(trackArtist.name) || albumArtistName,
+      durationMs: (asNumber(item.duration) ?? 0) * 1000 || null,
+      isrc: asString(item.isrc) || null,
+      trackPosition: asNumber(item.track_position) ?? index + 1,
+      diskNumber: asNumber(item.disk_number) ?? 1,
+    });
+  });
+  const recordType = asString(album.record_type) || "album";
+  return {
+    source: "deezer",
+    sourceId: Number(albumId),
+    albumId: deezerAlbumId(albumId),
+    title: asString(album.title),
+    artistId: albumArtistId,
+    artistName: albumArtistName,
+    recordType,
+    releaseDate: asString(album.release_date) || null,
+    label: asString(album.label) || null,
+    upc: asString(album.upc) || null,
+    cover,
+    genre: genres.length > 0 ? asString(genres[0].name) || null : null,
+    nbTracks: asNumber(album.nb_tracks),
+    tracks,
+  };
+}
+
+export async function resolveItunesAlbum(collectionId: number | string): Promise<ResolvedAlbum> {
+  const payload = asRecord(
+    await requestJson(`${ITUNES_API.replace("/search", "/lookup")}?${new URLSearchParams({ id: String(collectionId), entity: "song", limit: "200" })}`),
+  );
+  const results = Array.isArray(payload.results) ? (payload.results as Record<string, unknown>[]) : [];
+  const collection = results.find((item) => asString(item.wrapperType) === "collection") || results[0];
+  if (!collection) throw new Error(`iTunes album ${collectionId} not found`);
+  const songs = results.filter((item) => asString(item.wrapperType) === "track");
+  const artwork = asString(collection.artworkUrl100).replace("100x100bb", "600x600bb") || null;
+  const tracks: AlbumTrackInput[] = [];
+  songs.forEach((song, index) => {
+    const trackId = asNumber(song.trackId);
+    if (!trackId) return;
+    const songArtwork = asString(song.artworkUrl100).replace("100x100bb", "600x600bb") || artwork;
+    tracks.push({
+      trackId,
+      title: asString(song.trackName),
+      artistId: asNumber(song.artistId),
+      artistName: asString(song.artistName) || asString(collection.artistName),
+      durationMs: asNumber(song.trackTimeMillis),
+      isrc: null,
+      trackPosition: asNumber(song.trackNumber) ?? index + 1,
+      diskNumber: asNumber(song.discNumber) ?? 1,
+      cover: songArtwork || null,
+    });
+  });
+  return {
+    source: "itunes",
+    sourceId: Number(collectionId),
+    albumId: itunesAlbumId(collectionId),
+    title: asString(collection.collectionName),
+    artistId: asNumber(collection.artistId),
+    artistName: asString(collection.artistName),
+    recordType: "album",
+    releaseDate: asString(collection.releaseDate).slice(0, 10) || null,
+    label: null,
+    upc: null,
+    cover: artwork,
+    genre: asString(collection.primaryGenreName) || null,
+    nbTracks: asNumber(collection.trackCount) ?? tracks.length,
+    tracks,
+  };
+}
+
+export type AlbumCandidate = {
+  source: "deezer" | "itunes";
+  sourceId: number;
+  albumId: string;
+  title: string;
+  artistName: string;
+  nbTracks: number | null;
+  score: number;
+};
+
+export async function searchDeezerAlbums(query: string, limit = 50): Promise<AlbumCandidate[]> {
+  let payload: Record<string, unknown>;
+  try {
+    payload = asRecord(await requestJson(`${DEEZER_API}/search/album?${new URLSearchParams({ q: query, limit: String(limit) })}`));
+  } catch {
+    return [];
+  }
+  const data = Array.isArray(payload.data) ? (payload.data as Record<string, unknown>[]) : [];
+  const results: AlbumCandidate[] = [];
+  for (const item of data) {
+    const sourceId = asNumber(item.id);
+    if (!sourceId) continue;
+    const artist = asRecord(item.artist);
+    const title = asString(item.title);
+    const artistName = asString(artist.name);
+    if (!queryMatchesText(`${title} ${artistName}`, query)) continue;
+    results.push({
+      source: "deezer",
+      sourceId,
+      albumId: deezerAlbumId(sourceId),
+      title,
+      artistName,
+      nbTracks: asNumber(item.nb_tracks),
+      score: scoreAlbumMatch(title, artistName, query),
+    });
+  }
+  results.sort((a, b) => b.score - a.score || (b.nbTracks ?? 0) - (a.nbTracks ?? 0) || a.sourceId - b.sourceId);
+  return results;
+}
+
+export async function searchItunesAlbums(query: string, limit = 25): Promise<AlbumCandidate[]> {
+  let payload: Record<string, unknown>;
+  try {
+    payload = asRecord(await requestJson(`${ITUNES_API}?${new URLSearchParams({ term: query, entity: "album", limit: String(limit) })}`));
+  } catch {
+    return [];
+  }
+  const results = Array.isArray(payload.results) ? (payload.results as Record<string, unknown>[]) : [];
+  const candidates: AlbumCandidate[] = [];
+  for (const item of results) {
+    const sourceId = asNumber(item.collectionId);
+    if (!sourceId) continue;
+    const title = asString(item.collectionName);
+    const artistName = asString(item.artistName);
+    if (!queryMatchesText(`${title} ${artistName}`, query)) continue;
+    candidates.push({
+      source: "itunes",
+      sourceId,
+      albumId: itunesAlbumId(sourceId),
+      title,
+      artistName,
+      nbTracks: asNumber(item.trackCount),
+      score: scoreAlbumMatch(title, artistName, query),
+    });
+  }
+  candidates.sort((a, b) => b.score - a.score || (b.nbTracks ?? 0) - (a.nbTracks ?? 0) || a.sourceId - b.sourceId);
+  return candidates;
+}
+
 export type MbRecording = {
   id: string;
   title: string;
@@ -434,8 +642,44 @@ export async function enrichAndStore(db: DatabaseSync, artist: string, title: st
   const mbArtist = await resolveMbArtist(artist);
   const entry = buildEntry({ artist, title, album, deezer, itunes, mbRecording, mbArtist });
   if (!entry) return null;
+  try {
+    if (deezer?.albumId) {
+      const resolved = await resolveDeezerAlbum(deezer.albumId);
+      storeSupplementaryAlbum(db, resolved, entry);
+      return entry;
+    }
+    if (itunes?.collectionId) {
+      const resolved = await resolveItunesAlbum(itunes.collectionId);
+      storeSupplementaryAlbum(db, resolved, entry);
+      return entry;
+    }
+  } catch {
+    // Fall back to the single track entry if the album request fails.
+  }
   storeSupplementaryEntry(db, entry);
   return entry;
+}
+
+async function enrichAlbumFromQuery(db: DatabaseSync, query: string, artist: string): Promise<void> {
+  const searchQuery = `${query} ${artist}`.trim();
+  for (const candidate of (await searchDeezerAlbums(searchQuery)).slice(0, MAX_CANDIDATES)) {
+    try {
+      const album = await resolveDeezerAlbum(candidate.sourceId);
+      storeSupplementaryAlbum(db, album, null);
+    } catch {
+      // Try the next candidate or iTunes.
+    }
+    if (hasSupplementaryMatches(db, "albums", query, artist)) return;
+  }
+  for (const candidate of (await searchItunesAlbums(searchQuery)).slice(0, MAX_CANDIDATES)) {
+    try {
+      const album = await resolveItunesAlbum(candidate.sourceId);
+      storeSupplementaryAlbum(db, album, null);
+    } catch {
+      // Try the next candidate.
+    }
+    if (hasSupplementaryMatches(db, "albums", query, artist)) return;
+  }
 }
 
 const inFlight = new Map<string, Promise<void>>();
@@ -525,7 +769,8 @@ export async function fallbackEnrichQuery(db: DatabaseSync, query: string, kind:
   if (existing) return existing;
   const task = (async () => {
     try {
-      await enrichFromQuery(db, query, artist);
+      if (kind === "albums") await enrichAlbumFromQuery(db, query, artist);
+      else await enrichFromQuery(db, query, artist);
     } finally {
       const resolved = hasSupplementaryMatches(db, kind, query, artist);
       try {

@@ -37,6 +37,8 @@ WORD_PUNCT_RE = re.compile(r"[^\w]|_", re.UNICODE)
 LATIN_RUN_RE = re.compile(r"[A-Za-z\u00C0-\u024F\u1E00-\u1EFF]+")
 
 _last_mb_call = 0.0
+_last_request = 0.0
+API_MIN_INTERVAL = float(os.environ.get("API_MIN_INTERVAL", "0.15"))
 
 
 def _norm(text: str | None) -> str:
@@ -88,16 +90,33 @@ def deezer_recording_id(track_id: int | str) -> str:
     return f"eeeeeeee-eeee-eeee-eeee-ee{_digit_id(track_id, 10, 'Deezer track')}"
 
 
+def _deezer_wide_suffix(value: int | str, letter: str, label: str) -> str:
+    text = str(int(value))
+    if len(text) <= 9:
+        return letter * 3 + _digit_id(value, 9, label)
+    if len(text) == 10:
+        return letter * 2 + text
+    raise ValueError(f"{label} id {value!r} does not fit in 9 or 10 digits")
+
+
 def deezer_album_id(album_id: int | str) -> str:
-    return f"bbbbbbbb-bbbb-bbbb-bbbb-bbb{_digit_id(album_id, 9, 'Deezer album')}"
+    return f"bbbbbbbb-bbbb-bbbb-bbbb-{_deezer_wide_suffix(album_id, 'b', 'Deezer album')}"
 
 
 def deezer_artist_id(artist_id: int | str) -> str:
-    return f"aaaaaaaa-aaaa-aaaa-aaaa-aaa{_digit_id(artist_id, 9, 'Deezer artist')}"
+    return f"aaaaaaaa-aaaa-aaaa-aaaa-{_deezer_wide_suffix(artist_id, 'a', 'Deezer artist')}"
 
 
 def deezer_release_id(album_id: int | str) -> str:
-    return f"dddddddd-dddd-dddd-dddd-ddd{_digit_id(album_id, 9, 'Deezer album')}"
+    return f"dddddddd-dddd-dddd-dddd-{_deezer_wide_suffix(album_id, 'd', 'Deezer album')}"
+
+
+def deezer_album_source_id(album_id: str) -> int | None:
+    suffix = album_id.rsplit("-", 1)[-1]
+    if len(suffix) != 12 or not suffix.startswith("bb"):
+        return None
+    digits = suffix[3:] if suffix[2] == "b" else suffix[2:]
+    return int(digits) if digits.isdigit() else None
 
 
 def deezer_track_id(track_id: int | str) -> str:
@@ -117,10 +136,15 @@ def itunes_artist_id(artist_id: int | str) -> str:
 
 
 def _request_json(url: str, *, params: dict | None = None, headers: dict | None = None, timeout: float = 15.0, tries: int = 3):
+    global _last_request
     if params:
         url = f"{url}?{urllib.parse.urlencode(params)}"
     last_error: Exception | None = None
     for attempt in range(tries):
+        wait = API_MIN_INTERVAL - (time.monotonic() - _last_request)
+        if wait > 0:
+            time.sleep(wait)
+        _last_request = time.monotonic()
         req = urllib.request.Request(url, headers={"User-Agent": UA, "Accept": "application/json", **(headers or {})})
         try:
             with urllib.request.urlopen(req, timeout=timeout) as response:
@@ -301,6 +325,204 @@ def resolve_itunes(artist: str, title: str, album: str | None = None) -> dict | 
     }
 
 
+def fetch_deezer_album_tracks(album_id: int | str) -> list[dict]:
+    tracks: list[dict] = []
+    url = f"{DEEZER_API}/album/{album_id}/tracks"
+    params = {"limit": 100}
+    for _ in range(10):
+        payload = _request_json(url, params=params)
+        data = payload.get("data") or []
+        tracks.extend(data)
+        next_url = payload.get("next")
+        if not next_url or not data:
+            break
+        url = str(next_url)
+        params = None
+    return tracks
+
+
+def resolve_deezer_album(album_id: int | str) -> dict:
+    album = _request_json(f"{DEEZER_API}/album/{album_id}")
+    try:
+        raw_tracks = fetch_deezer_album_tracks(album_id)
+    except RuntimeError:
+        raw_tracks = (album.get("tracks") or {}).get("data") or []
+    if not raw_tracks:
+        raw_tracks = (album.get("tracks") or {}).get("data") or []
+    artist = album.get("artist") if isinstance(album.get("artist"), dict) else {}
+    album_artist_id = artist.get("id")
+    album_artist_name = str(artist.get("name") or "").strip()
+    genres = album.get("genres", {}).get("data") if isinstance(album.get("genres"), dict) else []
+    cover = album.get("cover_xl") or album.get("cover_big") or album.get("cover_medium") or album.get("cover")
+    tracks = []
+    for index, item in enumerate(raw_tracks):
+        if not isinstance(item, dict) or not item.get("id"):
+            continue
+        track_artist = item.get("artist") if isinstance(item.get("artist"), dict) else artist
+        tracks.append({
+            "track_id": int(item["id"]),
+            "title": str(item.get("title") or item.get("title_short") or "").strip(),
+            "artist_id": track_artist.get("id"),
+            "artist_name": str(track_artist.get("name") or album_artist_name).strip(),
+            "duration_ms": int(item.get("duration") or 0) * 1000 or None,
+            "isrc": str(item.get("isrc") or "").strip() or None,
+            "track_position": int(item.get("track_position") or index + 1),
+            "disk_number": int(item.get("disk_number") or 1),
+        })
+    return {
+        "source": "deezer",
+        "source_id": int(album_id),
+        "album_id": deezer_album_id(album_id),
+        "title": str(album.get("title") or "").strip(),
+        "artist_id": album_artist_id,
+        "artist_name": album_artist_name,
+        "record_type": str(album.get("record_type") or "album"),
+        "release_date": album.get("release_date") or None,
+        "label": str(album.get("label") or "").strip() or None,
+        "upc": str(album.get("upc") or "").strip() or None,
+        "cover": cover,
+        "genre": str(genres[0].get("name")) if genres and isinstance(genres[0], dict) and genres[0].get("name") else None,
+        "nb_tracks": album.get("nb_tracks"),
+        "tracks": tracks,
+    }
+
+
+def resolve_itunes_album(collection_id: int | str) -> dict:
+    payload = _request_json(
+        "https://itunes.apple.com/lookup",
+        params={"id": collection_id, "entity": "song", "limit": 200},
+    )
+    results = payload.get("results") or []
+    collection = next((item for item in results if isinstance(item, dict) and item.get("wrapperType") == "collection"), None)
+    songs = [item for item in results if isinstance(item, dict) and item.get("wrapperType") == "track"]
+    if collection is None and songs:
+        collection = songs[0]
+    if not collection:
+        raise RuntimeError(f"iTunes album {collection_id} not found")
+    artwork = str(collection.get("artworkUrl100") or "")
+    if artwork:
+        artwork = artwork.replace("100x100bb", "600x600bb")
+    tracks = []
+    for index, song in enumerate(songs):
+        song_artwork = str(song.get("artworkUrl100") or "")
+        if song_artwork:
+            song_artwork = song_artwork.replace("100x100bb", "600x600bb")
+        tracks.append({
+            "track_id": int(song["trackId"]),
+            "title": str(song.get("trackName") or "").strip(),
+            "artist_id": song.get("artistId"),
+            "artist_name": str(song.get("artistName") or collection.get("artistName") or "").strip(),
+            "duration_ms": int(song.get("trackTimeMillis") or 0) or None,
+            "isrc": None,
+            "track_position": int(song.get("trackNumber") or index + 1),
+            "disk_number": int(song.get("discNumber") or 1),
+            "cover": song_artwork or artwork or None,
+        })
+    return {
+        "source": "itunes",
+        "source_id": int(collection_id),
+        "album_id": itunes_album_id(collection_id),
+        "title": str(collection.get("collectionName") or "").strip(),
+        "artist_id": collection.get("artistId"),
+        "artist_name": str(collection.get("artistName") or "").strip(),
+        "record_type": "album",
+        "release_date": str(collection.get("releaseDate") or "")[:10] or None,
+        "label": None,
+        "upc": None,
+        "cover": artwork or None,
+        "genre": collection.get("primaryGenreName"),
+        "nb_tracks": collection.get("trackCount") or len(tracks),
+        "tracks": tracks,
+    }
+
+
+def _query_matches_text(text: str, query: str) -> bool:
+    tokens = _norm(query).split()
+    if not tokens:
+        return False
+    words = _norm(text).split()
+    compact = "".join(words)
+    for token in tokens:
+        if any(word.startswith(token) for word in words):
+            continue
+        if len(token) > 2 and token in compact:
+            continue
+        return False
+    return True
+
+
+def _score_album_match(title: str, artist: str, query: str) -> int:
+    title_n, artist_n = _norm(title), _norm(artist)
+    query_n = _norm(query)
+    score = 0
+    if title_n == query_n:
+        score += 20
+    elif title_n.startswith(query_n):
+        score += 10
+    elif query_n and query_n in title_n:
+        score += 6
+    if artist_n and artist_n in query_n:
+        score += 4
+    return score
+
+
+def search_deezer_albums(query: str, limit: int = 50) -> list[dict]:
+    try:
+        payload = _request_json(f"{DEEZER_API}/search/album", params={"q": query, "limit": limit})
+    except RuntimeError:
+        return []
+    results = []
+    for item in payload.get("data") or []:
+        if not isinstance(item, dict) or not item.get("id"):
+            continue
+        artist = item.get("artist") if isinstance(item.get("artist"), dict) else {}
+        title = str(item.get("title") or "").strip()
+        artist_name = str(artist.get("name") or "").strip()
+        if not _query_matches_text(f"{title} {artist_name}", query):
+            continue
+        results.append({
+            "source": "deezer",
+            "source_id": int(item["id"]),
+            "album_id": deezer_album_id(item["id"]),
+            "title": title,
+            "artist_name": artist_name,
+            "artist_id": artist.get("id"),
+            "nb_tracks": item.get("nb_tracks"),
+            "cover": item.get("cover_xl") or item.get("cover_big") or item.get("cover_medium") or item.get("cover"),
+            "score": _score_album_match(title, artist_name, query),
+        })
+    results.sort(key=lambda item: (-item["score"], -(item.get("nb_tracks") or 0), item["source_id"]))
+    return results
+
+
+def search_itunes_albums(query: str, limit: int = 25) -> list[dict]:
+    try:
+        payload = _request_json("https://itunes.apple.com/search", params={"term": query, "entity": "album", "limit": limit})
+    except RuntimeError:
+        return []
+    results = []
+    for item in payload.get("results") or []:
+        if not isinstance(item, dict) or not item.get("collectionId"):
+            continue
+        title = str(item.get("collectionName") or "").strip()
+        artist_name = str(item.get("artistName") or "").strip()
+        if not _query_matches_text(f"{title} {artist_name}", query):
+            continue
+        results.append({
+            "source": "itunes",
+            "source_id": int(item["collectionId"]),
+            "album_id": itunes_album_id(item["collectionId"]),
+            "title": title,
+            "artist_name": artist_name,
+            "artist_id": item.get("artistId"),
+            "nb_tracks": item.get("trackCount"),
+            "cover": str(item.get("artworkUrl100") or "").replace("100x100bb", "600x600bb") or None,
+            "score": _score_album_match(title, artist_name, query),
+        })
+    results.sort(key=lambda item: (-item["score"], -(item.get("nb_tracks") or 0), item["source_id"]))
+    return results
+
+
 def _musicbrainz_get(path: str, params: dict) -> dict:
     global _last_mb_call
     wait = 1.05 - (time.monotonic() - _last_mb_call)
@@ -450,6 +672,15 @@ CREATE TABLE IF NOT EXISTS enrichment_cache (
     resolved INTEGER NOT NULL,
     expires_at INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS album_sources (
+    album_id TEXT PRIMARY KEY,
+    source TEXT NOT NULL,
+    deezer_album_id INTEGER,
+    itunes_collection_id INTEGER,
+    track_count INTEGER NOT NULL DEFAULT 0,
+    complete INTEGER NOT NULL DEFAULT 0,
+    updated_at INTEGER NOT NULL
+);
 """
 
 SEARCH_TABLES = {
@@ -463,6 +694,7 @@ def open_db(path: Path | str) -> sqlite3.Connection:
     db_path = Path(path)
     db_path.parent.mkdir(parents=True, exist_ok=True)
     db = sqlite3.connect(str(db_path), timeout=30)
+    db.row_factory = sqlite3.Row
     db.execute("PRAGMA busy_timeout=30000")
     db.executescript(SCHEMA)
     db.commit()
@@ -796,11 +1028,549 @@ def store_entry(db: sqlite3.Connection, entry: dict) -> None:
     db.commit()
 
 
+SYNTHETIC_PREFIXES = {
+    "aaaaaaaa", "bbbbbbbb", "cccccccc", "dddddddd",
+    "eeeeeeee", "ffffffff", "fbfbfbfb", "fafafafa",
+}
+
+
+def _is_synthetic_id(value: str | None) -> bool:
+    return bool(isinstance(value, str) and value[:8] in SYNTHETIC_PREFIXES)
+
+
+def _load_existing_track_maps(db: sqlite3.Connection) -> tuple[dict[int, str], dict[int, str]]:
+    deezer_tracks: dict[int, str] = {}
+    itunes_tracks: dict[int, str] = {}
+    for recording_id, raw in db.execute("SELECT recording_id, sources FROM track_sources"):
+        try:
+            data = json.loads(raw or "{}")
+        except ValueError:
+            continue
+        for key, target in (("deezer_track_id", deezer_tracks), ("itunes_track_id", itunes_tracks)):
+            value = data.get(key)
+            if value is None:
+                continue
+            try:
+                numeric = int(value)
+            except (TypeError, ValueError):
+                continue
+            previous = target.get(numeric)
+            if previous is None or (_is_synthetic_id(previous) and not _is_synthetic_id(recording_id)):
+                target[numeric] = recording_id
+    return deezer_tracks, itunes_tracks
+
+
+def _ensure_artist_row(db: sqlite3.Connection, artist_id: str, name: str, genre: str | None = None) -> None:
+    if not artist_id or not name:
+        return
+    if db.execute("SELECT 1 FROM artists WHERE id = ?", (artist_id,)).fetchone():
+        return
+    _upsert_row(db, "artists", {
+        "id": artist_id,
+        "name": name,
+        "name_key": fold_key(name),
+        "sort_name": name,
+        "type": None,
+        "disambiguation": "",
+        "genres": json.dumps([genre] if genre else [], separators=(",", ":")),
+        "aliases": "[]",
+        "folded": folded_tokens(name),
+        "image": None,
+        "listeners": 0,
+    })
+
+
+def _album_summary_from_row(row: sqlite3.Row, track_count: int) -> dict:
+    try:
+        secondary = json.loads(row["secondary_types"] or "[]")
+    except ValueError:
+        secondary = []
+    return {
+        "id": row["id"],
+        "title": row["title"],
+        "type": row["type"] or "Album",
+        "secondaryTypes": secondary,
+        "releaseStatuses": ["Official"],
+        "firstReleaseDate": row["release_date"],
+        "rating": None,
+        "cover": row["cover"],
+        "trackCount": track_count,
+        "listeners": row["listeners"] or 0,
+    }
+
+
+def _rebuild_synthetic_artist_doc(db: sqlite3.Connection, artist_id: str) -> None:
+    row = db.execute("SELECT * FROM artists WHERE id = ?", (artist_id,)).fetchone()
+    if row is None:
+        return
+    try:
+        genres = json.loads(row["genres"] or "[]")
+        aliases = json.loads(row["aliases"] or "[]")
+    except ValueError:
+        genres, aliases = [], []
+    track_counts = dict(db.execute("SELECT album_id, count(*) FROM tracks GROUP BY album_id"))
+    album_rows = db.execute(
+        "SELECT id, title, type, secondary_types, release_date, cover, listeners FROM albums WHERE artist_id = ? ORDER BY rowid",
+        (artist_id,),
+    ).fetchall()
+    track_rows = db.execute(
+        "SELECT id, title, album_id, duration_ms, listeners FROM tracks WHERE artist_id = ? ORDER BY rowid LIMIT 20",
+        (artist_id,),
+    ).fetchall()
+    doc = {
+        "id": artist_id,
+        "name": row["name"],
+        "sortName": row["sort_name"],
+        "type": row["type"],
+        "status": None,
+        "disambiguation": row["disambiguation"],
+        "overview": "",
+        "genres": genres,
+        "aliases": aliases,
+        "images": [{"kind": "Poster", "url": row["image"]}] if row["image"] else [],
+        "links": [],
+        "rating": None,
+        "listeners": row["listeners"] or 0,
+        "albums": [_album_summary_from_row(album, track_counts.get(album["id"], 0)) for album in album_rows],
+        "appearsOn": [],
+        "topTracks": [{
+            "recordingId": track["id"],
+            "title": track["title"],
+            "albumId": track["album_id"],
+            "durationMs": track["duration_ms"],
+            "listeners": track["listeners"] or 0,
+        } for track in track_rows],
+        "similar": [],
+    }
+    db.execute(
+        "INSERT OR REPLACE INTO artist_docs (id, doc) VALUES (?, ?)",
+        (artist_id, json.dumps(doc, separators=(",", ":"), ensure_ascii=False)),
+    )
+
+
+def _store_album(db: sqlite3.Connection, album: dict, matched_entry: dict | None = None) -> dict:
+    source = album["source"]
+    source_id = int(album["source_id"])
+    album_id = album["album_id"]
+    album_title = album["title"] or (matched_entry or {}).get("album_title") or "Unknown Album"
+    album_type = "Single" if str(album.get("record_type") or "").lower() == "single" else (
+        "EP" if str(album.get("record_type") or "").lower() == "ep" else "Album"
+    )
+    cover = album.get("cover") or (matched_entry or {}).get("cover")
+    release_date = album.get("release_date") or (matched_entry or {}).get("release_date")
+    genre = album.get("genre") or (matched_entry or {}).get("genre")
+    label = album.get("label") or (matched_entry or {}).get("label")
+    tracks = [track for track in album.get("tracks") or [] if track.get("track_id")]
+
+    before_ids = {row[0] for row in db.execute("SELECT id FROM tracks")}
+    deezer_map, itunes_map = _load_existing_track_maps(db)
+    existing_album = db.execute(
+        "SELECT id, title, artist_id, artist_name, type, secondary_types, release_date, cover FROM albums WHERE id = ?",
+        (album_id,),
+    ).fetchone()
+
+    album_artist_name = album.get("artist_name") or (matched_entry or {}).get("artist_name") or album_title
+    album_artist_id: str | None = None
+    album_artist_synthetic = True
+    if existing_album is not None and existing_album["artist_name"] and _norm(existing_album["artist_name"]) == _norm(album_artist_name):
+        album_artist_id = existing_album["artist_id"]
+        album_artist_name = existing_album["artist_name"]
+        album_artist_synthetic = _is_synthetic_id(album_artist_id)
+    elif matched_entry and _norm(matched_entry.get("artist_name")) == _norm(album_artist_name):
+        album_artist_id = matched_entry["artist_id"]
+        album_artist_name = matched_entry["artist_name"]
+        album_artist_synthetic = bool(matched_entry.get("synthetic_artist", _is_synthetic_id(album_artist_id)))
+    elif source == "deezer" and album.get("artist_id"):
+        album_artist_id = deezer_artist_id(album["artist_id"])
+        album_artist_synthetic = True
+    elif source == "itunes" and album.get("artist_id"):
+        album_artist_id = itunes_artist_id(album["artist_id"])
+        album_artist_synthetic = True
+    else:
+        album_artist_id = album_id
+        album_artist_synthetic = True
+
+    synthetic_artists: dict[str, str] = {}
+    if album_artist_synthetic:
+        synthetic_artists[album_artist_id] = album_artist_name
+        _ensure_artist_row(db, album_artist_id, album_artist_name, genre)
+
+    track_entries = []
+    deezer_artist_keys: dict[int, str] = {}
+    if source == "deezer" and album.get("artist_id"):
+        deezer_artist_keys[int(album["artist_id"])] = album_artist_id
+
+    for index, track in enumerate(tracks):
+        track_id = int(track["track_id"])
+        matched = None
+        if matched_entry:
+            if source == "deezer" and matched_entry.get("deezer_track_id") is not None:
+                try:
+                    if int(matched_entry["deezer_track_id"]) == track_id:
+                        matched = matched_entry
+                except (TypeError, ValueError):
+                    pass
+            if matched is None and source == "itunes" and matched_entry.get("itunes_track_id") is not None:
+                try:
+                    if int(matched_entry["itunes_track_id"]) == track_id:
+                        matched = matched_entry
+                except (TypeError, ValueError):
+                    pass
+            if matched is None:
+                expected_recording = deezer_recording_id(track_id) if source == "deezer" else itunes_recording_id(track_id)
+                if matched_entry.get("recording_id") == expected_recording:
+                    matched = matched_entry
+
+        existing_recording_id = None
+        if matched is None:
+            existing_recording_id = (deezer_map if source == "deezer" else itunes_map).get(track_id)
+
+        if matched is not None:
+            entry = dict(matched)
+            entry["album_id"] = album_id
+            entry["album_title"] = album_title
+            entry["album_type"] = album_type
+            entry["release_date"] = release_date or entry.get("release_date")
+            entry["genre"] = genre or entry.get("genre")
+            entry["label"] = label or entry.get("label")
+            entry["cover"] = album.get("cover") or entry.get("cover")
+            entry["title"] = track.get("title") or entry.get("title") or ""
+            entry["duration_ms"] = entry.get("duration_ms") or track.get("duration_ms")
+            entry["synthetic_artist"] = bool(entry.get("synthetic_artist", _is_synthetic_id(entry.get("artist_id"))))
+            if source == "deezer":
+                entry["deezer_album_id"] = source_id
+                entry["deezer_track_id"] = entry.get("deezer_track_id") or track_id
+                entry["deezer_artist_id"] = entry.get("deezer_artist_id") or track.get("artist_id")
+            elif source == "itunes":
+                entry["itunes_collection_id"] = source_id
+                entry["itunes_track_id"] = entry.get("itunes_track_id") or track_id
+                entry["itunes_artist_id"] = entry.get("itunes_artist_id") or track.get("artist_id")
+        elif existing_recording_id is not None:
+            existing_row = db.execute(
+                "SELECT id, title, artist_id, artist_name, duration_ms FROM tracks WHERE id = ?",
+                (existing_recording_id,),
+            ).fetchone()
+            source_row = db.execute(
+                "SELECT sources FROM track_sources WHERE recording_id = ?", (existing_recording_id,)
+            ).fetchone()
+            try:
+                source_data = json.loads(source_row["sources"]) if source_row and source_row["sources"] else {}
+            except ValueError:
+                source_data = {}
+            entry = {
+                "recording_id": existing_recording_id,
+                "title": existing_row["title"] if existing_row else (track.get("title") or ""),
+                "artist_id": existing_row["artist_id"] if existing_row else album_artist_id,
+                "artist_name": existing_row["artist_name"] if existing_row else album_artist_name,
+                "album_id": album_id,
+                "album_title": album_title,
+                "album_type": album_type,
+                "release_date": release_date,
+                "genre": genre,
+                "label": label,
+                "cover": album.get("cover") or (matched_entry or {}).get("cover"),
+                "duration_ms": (existing_row["duration_ms"] if existing_row else None) or track.get("duration_ms"),
+                "sources": source_data.get("sources") or [source],
+                "isrc": source_data.get("isrc") or track.get("isrc"),
+                "deezer_track_id": source_data.get("deezer_track_id") or (track_id if source == "deezer" else None),
+                "deezer_album_id": source_data.get("deezer_album_id") or (source_id if source == "deezer" else None),
+                "deezer_artist_id": source_data.get("deezer_artist_id") or (track.get("artist_id") if source == "deezer" else None),
+                "itunes_track_id": source_data.get("itunes_track_id") or (track_id if source == "itunes" else None),
+                "itunes_collection_id": source_data.get("itunes_collection_id") or (source_id if source == "itunes" else None),
+                "itunes_artist_id": source_data.get("itunes_artist_id") or (track.get("artist_id") if source == "itunes" else None),
+                "mb_recording": source_data.get("musicbrainz_recording"),
+            }
+            entry["synthetic_artist"] = _is_synthetic_id(entry["artist_id"])
+        else:
+            track_artist_name = track.get("artist_name") or album_artist_name
+            if _norm(track_artist_name) == _norm(album.get("artist_name") or ""):
+                artist_id, artist_name, synthetic_artist = album_artist_id, album_artist_name, album_artist_synthetic
+            elif source == "deezer" and track.get("artist_id"):
+                artist_id = deezer_artist_id(track["artist_id"])
+                artist_name = track_artist_name
+                synthetic_artist = True
+            elif source == "itunes" and track.get("artist_id"):
+                artist_id = itunes_artist_id(track["artist_id"])
+                artist_name = track_artist_name
+                synthetic_artist = True
+            else:
+                artist_id, artist_name, synthetic_artist = album_artist_id, track_artist_name, album_artist_synthetic
+            recording_id = deezer_recording_id(track_id) if source == "deezer" else itunes_recording_id(track_id)
+            entry = {
+                "recording_id": recording_id,
+                "title": track.get("title") or "",
+                "artist_id": artist_id,
+                "artist_name": artist_name,
+                "album_id": album_id,
+                "album_title": album_title,
+                "album_type": album_type,
+                "release_date": release_date,
+                "genre": genre,
+                "label": label,
+                "cover": cover,
+                "duration_ms": track.get("duration_ms"),
+                "sources": [source],
+                "isrc": track.get("isrc"),
+                "deezer_track_id": track_id if source == "deezer" else None,
+                "deezer_album_id": source_id if source == "deezer" else None,
+                "deezer_artist_id": track.get("artist_id") if source == "deezer" else None,
+                "itunes_track_id": track_id if source == "itunes" else None,
+                "itunes_collection_id": source_id if source == "itunes" else None,
+                "itunes_artist_id": track.get("artist_id") if source == "itunes" else None,
+                "mb_recording": None,
+                "synthetic_artist": synthetic_artist,
+            }
+
+        if entry.get("synthetic_artist") or _is_synthetic_id(entry.get("artist_id")):
+            synthetic_artists[entry["artist_id"]] = entry["artist_name"]
+            _ensure_artist_row(db, entry["artist_id"], entry["artist_name"], genre)
+
+        _upsert_row(db, "tracks", {
+            "id": entry["recording_id"],
+            "title": entry["title"],
+            "title_key": fold_key(entry["title"]),
+            "artist_id": entry["artist_id"],
+            "artist_name": entry["artist_name"],
+            "album_id": album_id,
+            "album_title": album_title,
+            "cover": entry.get("cover"),
+            "duration_ms": entry.get("duration_ms"),
+            "folded": folded_tokens(entry["title"], entry["artist_name"]),
+            "listeners": 0,
+        })
+        source_record = {
+            "sources": entry.get("sources") or [source],
+            "isrc": entry.get("isrc"),
+            "deezer_track_id": entry.get("deezer_track_id"),
+            "deezer_album_id": entry.get("deezer_album_id"),
+            "deezer_artist_id": entry.get("deezer_artist_id"),
+            "itunes_track_id": entry.get("itunes_track_id"),
+            "itunes_collection_id": entry.get("itunes_collection_id"),
+            "itunes_artist_id": entry.get("itunes_artist_id"),
+            "musicbrainz_recording": bool(entry.get("mb_recording")),
+        }
+        db.execute(
+            "INSERT OR REPLACE INTO track_sources (recording_id, artist, title, album, sources, updated_at) VALUES (?, ?, ?, ?, ?, ?)",
+            (
+                entry["recording_id"],
+                entry["artist_name"],
+                entry["title"],
+                album_title,
+                json.dumps(source_record, separators=(",", ":"), ensure_ascii=False),
+                int(time.time()),
+            ),
+        )
+        recording_blob = _uuid_blob(entry["recording_id"])
+        album_blob = _uuid_blob(album_id)
+        artist_blob = _uuid_blob(entry["artist_id"])
+        if entry.get("isrc"):
+            db.execute(
+                "INSERT OR REPLACE INTO ids (key, recording, album, artist) VALUES (?, ?, ?, ?)",
+                (f"isrc:{entry['isrc']}", recording_blob, album_blob, artist_blob),
+            )
+        if source == "deezer" and entry.get("deezer_artist_id") is not None:
+            try:
+                deezer_artist_keys[int(entry["deezer_artist_id"])] = entry["artist_id"]
+            except (TypeError, ValueError):
+                pass
+        position = int(track.get("track_position") or index + 1)
+        disc = int(track.get("disk_number") or 1)
+        release_track_id = deezer_track_id(track_id) if source == "deezer" else itunes_recording_id(track_id)
+        doc_track = {
+            "id": release_track_id,
+            "recordingId": entry["recording_id"],
+            "oldRecordingIds": [],
+            "title": entry["title"],
+            "trackNumber": position,
+            "trackPosition": position,
+            "mediumNumber": disc,
+            "durationMs": entry.get("duration_ms"),
+            "artistId": entry["artist_id"],
+        }
+        if entry["artist_id"] != album_artist_id or _norm(entry["artist_name"]) != _norm(album_artist_name):
+            doc_track["credits"] = [{"id": entry["artist_id"], "name": entry["artist_name"], "joinPhrase": ""}]
+        track_entries.append(doc_track)
+
+    folded_album = folded_tokens(album_title, album_artist_name)
+    _upsert_row(db, "albums", {
+        "id": album_id,
+        "title": album_title,
+        "title_key": fold_key(album_title),
+        "artist_id": album_artist_id,
+        "artist_name": album_artist_name,
+        "type": album_type,
+        "secondary_types": "[]",
+        "release_date": release_date,
+        "cover": cover,
+        "folded": folded_album,
+        "listeners": 0,
+    })
+
+    links = []
+    if source == "deezer":
+        links.append({"type": "deezer", "target": f"https://www.deezer.com/album/{source_id}"})
+    else:
+        links.append({"type": "itunes", "target": f"https://music.apple.com/album/{source_id}"})
+    release_id = deezer_release_id(source_id) if source == "deezer" else itunes_album_id(source_id)
+    release = {
+        "id": release_id,
+        "title": album_title,
+        "status": "Official",
+        "country": [],
+        "label": [label] if label else [],
+        "media": [{"format": "Digital Media", "name": "", "position": 1}],
+        "trackCount": len(track_entries),
+        "tracks": track_entries,
+        "releaseDate": release_date,
+        "disambiguation": "",
+    }
+    if label:
+        release["labels"] = [{"id": "", "name": label}]
+    album_doc = {
+        "id": album_id,
+        "title": album_title,
+        "artistId": album_artist_id,
+        "artists": [{
+            "id": album_artist_id,
+            "name": album_artist_name,
+            "sortName": album_artist_name,
+            "aliases": [],
+            "disambiguation": "",
+        }],
+        "type": album_type,
+        "secondaryTypes": [],
+        "releaseDate": release_date,
+        "genres": [genre] if genre else [],
+        "aliases": [],
+        "overview": "",
+        "images": [{"kind": "Cover", "url": cover}] if cover else [],
+        "cover": cover,
+        "links": links,
+        "releases": [release],
+        "rating": None,
+    }
+    db.execute(
+        "INSERT OR REPLACE INTO album_docs (id, doc) VALUES (?, ?)",
+        (album_id, json.dumps(album_doc, separators=(",", ":"), ensure_ascii=False)),
+    )
+    album_blob = _uuid_blob(album_id)
+    if source == "deezer":
+        if album.get("artist_id"):
+            deezer_artist_keys[int(album["artist_id"])] = album_artist_id
+        db.execute(
+            "INSERT OR REPLACE INTO ids (key, recording, album, artist) VALUES (?, ?, ?, ?)",
+            (f"deezer-album:{source_id}", None, album_blob, _uuid_blob(album_artist_id)),
+        )
+    for deezer_artist_id_value, artist_id in deezer_artist_keys.items():
+        db.execute(
+            "INSERT OR REPLACE INTO ids (key, recording, album, artist) VALUES (?, ?, ?, ?)",
+            (f"deezer-artist:{deezer_artist_id_value}", None, None, _uuid_blob(artist_id)),
+        )
+    expected_tracks = album.get("nb_tracks")
+    complete = bool(track_entries) and (not expected_tracks or len(track_entries) >= int(expected_tracks))
+    db.execute(
+        "INSERT OR REPLACE INTO album_sources (album_id, source, deezer_album_id, itunes_collection_id, track_count, complete, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+        (
+            album_id,
+            source,
+            source_id if source == "deezer" else None,
+            source_id if source == "itunes" else None,
+            len(track_entries),
+            1 if complete else 0,
+            int(time.time()),
+        ),
+    )
+    for artist_id in synthetic_artists:
+        _rebuild_synthetic_artist_doc(db, artist_id)
+    db.commit()
+    after_ids = {row[0] for row in db.execute("SELECT id FROM tracks")}
+    return {
+        "album_id": album_id,
+        "title": album_title,
+        "source": source,
+        "source_id": source_id,
+        "track_count": len(track_entries),
+        "tracks_inserted": len(after_ids - before_ids),
+        "complete": complete,
+    }
+
+
+def enrich_album_deezer(db: sqlite3.Connection, album_id: int | str, matched_entry: dict | None = None) -> dict:
+    album = resolve_deezer_album(album_id)
+    return _store_album(db, album, matched_entry)
+
+
+def enrich_album_itunes(db: sqlite3.Connection, collection_id: int | str, matched_entry: dict | None = None) -> dict:
+    album = resolve_itunes_album(collection_id)
+    return _store_album(db, album, matched_entry)
+
+
+def enrich_album_from_search(db: sqlite3.Connection, query: str, artist: str = "") -> dict | None:
+    search_query = f"{query} {artist}".strip()
+    for candidate in search_deezer_albums(search_query)[:2]:
+        try:
+            return enrich_album_deezer(db, candidate["source_id"])
+        except Exception:
+            continue
+    for candidate in search_itunes_albums(search_query)[:2]:
+        try:
+            return enrich_album_itunes(db, candidate["source_id"])
+        except Exception:
+            continue
+    return None
+
+
+def backfill_albums(db: sqlite3.Connection, delay: float = 0.5, only: set[str] | None = None, force: bool = False) -> list[dict]:
+    tasks: dict[str, tuple[str, int]] = {}
+    for row in db.execute("SELECT album_id, source, deezer_album_id, itunes_collection_id FROM album_sources"):
+        if row["source"] == "deezer" and row["deezer_album_id"]:
+            tasks[row["album_id"]] = ("deezer", int(row["deezer_album_id"]))
+        elif row["source"] == "itunes" and row["itunes_collection_id"]:
+            tasks[row["album_id"]] = ("itunes", int(row["itunes_collection_id"]))
+    album_ids = {row[0] for row in db.execute("SELECT id FROM albums")} | {row[0] for row in db.execute("SELECT id FROM album_docs")}
+    for album_id in sorted(album_ids):
+        if album_id in tasks:
+            continue
+        deezer_source_id = deezer_album_source_id(album_id)
+        if album_id.startswith("bbbbbbbb-bbbb-bbbb-bbbb-") and deezer_source_id is not None:
+            tasks[album_id] = ("deezer", deezer_source_id)
+        elif album_id.startswith("fbfbfbfb-fbfb-fbfb-fbfb-fb") and album_id[-10:].isdigit():
+            tasks[album_id] = ("itunes", int(album_id[-10:]))
+    results: list[dict] = []
+    for album_id, (source, source_id) in tasks.items():
+        if only and album_id not in only:
+            continue
+        if not force:
+            stored = db.execute("SELECT complete FROM album_sources WHERE album_id = ?", (album_id,)).fetchone()
+            if stored is not None and stored["complete"]:
+                results.append({"album_id": album_id, "skipped": True})
+                continue
+        if delay > 0:
+            time.sleep(delay)
+        try:
+            summary = enrich_album_deezer(db, source_id) if source == "deezer" else enrich_album_itunes(db, source_id)
+        except Exception as error:
+            summary = {"album_id": album_id, "source": source, "source_id": source_id, "error": str(error)}
+        results.append(summary)
+        print(json.dumps(summary, ensure_ascii=False), flush=True)
+    return results
+
+
 def enrich_into_db(db: sqlite3.Connection, artist: str, title: str, album: str | None = None) -> dict | None:
     entry = enrich_track(artist, title, album)
     if entry is None:
         return None
-    store_entry(db, entry)
+    summary = None
+    try:
+        if entry.get("deezer_album_id"):
+            summary = enrich_album_deezer(db, entry["deezer_album_id"], matched_entry=entry)
+        elif entry.get("itunes_collection_id"):
+            summary = enrich_album_itunes(db, entry["itunes_collection_id"], matched_entry=entry)
+    except Exception:
+        summary = None
+    if summary is None:
+        store_entry(db, entry)
+    entry["album_track_count"] = summary["track_count"] if summary else 1
     return entry
 
 
@@ -917,7 +1687,22 @@ def main() -> None:
     apply_cmd = sub.add_parser("apply", help="upsert supplementary data into an upstream-built origin directory")
     apply_cmd.add_argument("--origin-dir", required=True)
 
+    album_cmd = sub.add_parser("enrich-album", help="store a full album tracklist from Deezer or iTunes")
+    album_group = album_cmd.add_mutually_exclusive_group(required=True)
+    album_group.add_argument("--deezer-id")
+    album_group.add_argument("--itunes-id")
+
+    search_album_cmd = sub.add_parser("search-album", help="search Deezer/iTunes for an album and store its full tracklist")
+    search_album_cmd.add_argument("--query", required=True)
+    search_album_cmd.add_argument("--artist", default="")
+
+    backfill_cmd = sub.add_parser("backfill", help="re-enrich stored albums to fetch their full tracklists")
+    backfill_cmd.add_argument("--delay", type=float, default=float(os.environ.get("BACKFILL_DELAY", "0.5")))
+    backfill_cmd.add_argument("--only", help="comma-separated supplementary album IDs")
+    backfill_cmd.add_argument("--force", action="store_true")
+
     sub.add_parser("list", help="list supplementary track sources")
+    sub.add_parser("list-albums", help="list supplementary albums and track counts")
 
     args = parser.parse_args()
     db_path = Path(args.db)
@@ -944,6 +1729,7 @@ def main() -> None:
                 "deezer_track_id": entry["deezer_track_id"],
                 "itunes_track_id": entry["itunes_track_id"],
                 "musicbrainz_recording": bool(entry["mb_recording"]),
+                "album_track_count": entry.get("album_track_count"),
             }, indent=2))
         elif args.command == "seed":
             items = json.loads(Path(args.file).read_text())
@@ -957,11 +1743,34 @@ def main() -> None:
                     "recording_id": entry["recording_id"] if entry else None,
                     "album_id": entry["album_id"] if entry else None,
                     "sources": entry["sources"] if entry else [],
+                    "album_track_count": entry.get("album_track_count") if entry else None,
                 })
+            print(json.dumps(results, indent=2))
+        elif args.command == "enrich-album":
+            if args.deezer_id:
+                summary = enrich_album_deezer(db, args.deezer_id)
+            else:
+                summary = enrich_album_itunes(db, args.itunes_id)
+            print(json.dumps(summary, indent=2))
+        elif args.command == "search-album":
+            summary = enrich_album_from_search(db, args.query, args.artist)
+            if summary is None:
+                raise SystemExit(f"no album match for {args.query!r}")
+            print(json.dumps(summary, indent=2))
+        elif args.command == "backfill":
+            only = {item.strip() for item in args.only.split(",")} if args.only else None
+            results = backfill_albums(db, delay=args.delay, only=only, force=args.force)
             print(json.dumps(results, indent=2))
         elif args.command == "list":
             for row in db.execute("SELECT recording_id, artist, title, album, sources FROM track_sources ORDER BY artist, title"):
                 print("\t".join(row))
+        elif args.command == "list-albums":
+            for row in db.execute("""
+                SELECT a.id, a.title, a.artist_name, coalesce(s.source, ''), coalesce(s.track_count, 0),
+                       coalesce(s.complete, 0), (SELECT count(*) FROM tracks t WHERE t.album_id = a.id)
+                FROM albums a LEFT JOIN album_sources s ON s.album_id = a.id ORDER BY a.title, a.id
+            """):
+                print("\t".join(str(value) for value in row))
     finally:
         db.close()
 

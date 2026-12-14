@@ -18,7 +18,9 @@ import {
   openSupplementaryDb,
   searchSupplementaryAlbums,
   searchSupplementaryTracks,
+  storeSupplementaryAlbum,
   storeSupplementaryEntry,
+  type ResolvedAlbum,
   type SupplementaryEntry,
 } from "./supplementary.ts";
 
@@ -63,7 +65,8 @@ describe("supplementary id convention", () => {
     assert.equal(deezerAlbumId(492310005), "bbbbbbbb-bbbb-bbbb-bbbb-bbb492310005");
     assert.equal(itunesRecordingId(1707227412), "ffffffff-ffff-ffff-ffff-ff1707227412");
     assert.equal(itunesAlbumId(1707227292), "fbfbfbfb-fbfb-fbfb-fbfb-fb1707227292");
-    assert.throws(() => deezerAlbumId(1234567890));
+    assert.equal(deezerAlbumId(1234567890), "bbbbbbbb-bbbb-bbbb-bbbb-bb1234567890");
+    assert.throws(() => deezerAlbumId(12345678901));
   });
 });
 
@@ -86,6 +89,72 @@ describe("supplementary sqlite store", () => {
     assert.equal((ids as Record<string, { recordingId: string | null }>)["isrc:USXB22100001"]?.recordingId, entry.recordingId);
     const { albumDoc } = buildSupplementaryDocs(entry);
     assert.equal((albumDoc.releases as Array<{ tracks: Array<{ recordingId: string }> }>)[0]?.tracks[0]?.recordingId, entry.recordingId);
+  });
+
+  it("stores a full album tracklist and upgrades a single-track album", () => {
+    const dir = mkdtempSync(join(tmpdir(), "aurral-supp-test-"));
+    cleanup.push(() => rmSync(dir, { recursive: true, force: true }));
+    const db = openSupplementaryDb(join(dir, "supplementary.sqlite"));
+    cleanup.push(() => db.close());
+    const matched = sampleEntry({
+      recordingId: deezerRecordingId(7292267),
+      title: "Koi Deewar Se (Album Version)",
+      artistId: "48ba0966-afe1-4d64-bfe8-7a9e1066c50f",
+      artistName: "Ashok Khosla",
+      albumId: deezerAlbumId(673084),
+      albumTitle: "Aftaab",
+      albumType: "Album",
+      cover: null,
+      durationMs: 392000,
+      releaseDate: "1985-01-01",
+      genre: null,
+      label: "Universal Music India Pvt Ltd.",
+      syntheticArtist: false,
+      hasSyntheticAlbum: true,
+      sources: ["deezer"],
+      isrc: "INUM70501774",
+      deezerTrackId: 7292267,
+      deezerAlbumId: 673084,
+      deezerArtistId: 116628,
+      itunesTrackId: null,
+      itunesCollectionId: null,
+      itunesArtistId: null,
+    });
+    storeSupplementaryEntry(db, matched);
+    const album: ResolvedAlbum = {
+      source: "deezer",
+      sourceId: 673084,
+      albumId: deezerAlbumId(673084),
+      title: "Aftaab",
+      artistId: 116628,
+      artistName: "Ashok Khosla",
+      recordType: "album",
+      releaseDate: "1985-01-01",
+      label: "Universal Music India Pvt Ltd.",
+      upc: "602498247099",
+      cover: null,
+      genre: null,
+      nbTracks: 3,
+      tracks: [
+        { trackId: 7292264, title: "Mile Kisise Nazar To (Album Version)", artistId: 116628, artistName: "Ashok Khosla", durationMs: 430000, isrc: "INUM70501775", trackPosition: 1, diskNumber: 1 },
+        { trackId: 7292267, title: "Koi Deewar Se (Album Version)", artistId: 116628, artistName: "Ashok Khosla", durationMs: 392000, isrc: "INUM70501774", trackPosition: 2, diskNumber: 1 },
+        { trackId: 7292268, title: "Sab Hath Chhudaye (Album Version)", artistId: 116628, artistName: "Ashok Khosla", durationMs: 405000, isrc: "INUM70501776", trackPosition: 3, diskNumber: 1 },
+      ],
+    };
+    const summary = storeSupplementaryAlbum(db, album, matched);
+    assert.equal(summary.trackCount, 3);
+    assert.equal(summary.tracksInserted, 2);
+    assert.equal(searchSupplementaryAlbums(db, "Aftaab", 24)[0]?.id, album.albumId);
+    assert.equal(searchSupplementaryTracks(db, "Sab Hath Chhudaye", 24)[0]?.recordingId, deezerRecordingId(7292268));
+    assert.equal(searchSupplementaryTracks(db, "Koi Deewar Se", 24)[0]?.recordingId, deezerRecordingId(7292267));
+    const doc = JSON.parse(getSupplementaryDoc(db, "album", album.albumId) ?? "{}") as {
+      releases: Array<{ tracks: Array<{ recordingId: string }> }>;
+    };
+    assert.equal(doc.releases[0]?.tracks.length, 3);
+    assert.equal(doc.releases[0]?.tracks[1]?.recordingId, deezerRecordingId(7292267));
+    const ids = lookupSupplementaryIds(db, ["isrc:INUM70501775", "isrc:INUM70501776", "deezer-album:673084"]);
+    assert.equal((ids as Record<string, { recordingId: string | null }>)["isrc:INUM70501775"]?.recordingId, deezerRecordingId(7292264));
+    assert.equal((ids as Record<string, { albumId: string | null }>)["deezer-album:673084"]?.albumId, album.albumId);
   });
 
   it("merges supplementary albums and tracks into a real artist document", () => {

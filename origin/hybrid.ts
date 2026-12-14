@@ -195,7 +195,15 @@ export function createHybridHandler(options: HybridOptions) {
     let local = localMatches();
     if (fallbackEnabled && kind !== "labels" && local.artists.length + local.albums.length + local.tracks.length === 0) {
       try {
-        await fallbackEnrichQuery(db, rawQuery, kind === "unified" ? "tracks" : kind, artist);
+        if (kind === "albums") {
+          await fallbackEnrichQuery(db, rawQuery, "albums", artist);
+        } else if (kind === "unified") {
+          await fallbackEnrichQuery(db, rawQuery, "tracks", artist);
+          local = localMatches();
+          if (local.albums.length === 0) await fallbackEnrichQuery(db, rawQuery, "albums", artist);
+        } else {
+          await fallbackEnrichQuery(db, rawQuery, kind, artist);
+        }
       } catch {
         // A fallback failure must never fail the upstream search path.
       }

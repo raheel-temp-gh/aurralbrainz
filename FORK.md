@@ -31,11 +31,23 @@ New stdlib-only module `aurral_data/supplementary.py` enriches the catalogue fro
 [iTunes Search API](https://performance-partners.apple.com/search-api), using MusicBrainz WS/2
 as the authority when the recording exists there.
 
-- **Pre-seeded / batch path** (`supplementary.py enrich`, `seed`, `apply`): resolves a track by
-  artist/title against Deezer (primary), iTunes (cross-check and fallback), and MusicBrainz
-  WS/2 recording/artist search. It writes a small `supplementary.sqlite` whose `tracks`,
-  `albums`, and `artists` tables mirror `search_index.py`, plus synthetic `album_docs` /
-  `artist_docs` and `/v1/ids` keys.
+- **Album-level tracklists**: enriching a track fetches its parent album's complete tracklist
+  (`/album/{id}` + paginated `/album/{id}/tracks` on Deezer, or `/lookup?id=<collectionId>&entity=song`
+  on iTunes) and stores every track under the synthetic conventions below, not just the matched
+  track. The synthetic album document's release contains the full ordered tracklist (positions,
+  disc numbers, per-track artists/credits, ISRC-backed `/v1/ids` rows).
+- **Album search entries**: album-name searches are filled from Deezer `/search/album?q=`
+  (filtered and scored locally, because Deezer's ranking can bury exact matches) and from
+  iTunes `/search?entity=album` followed by `lookup?entity=song` when Deezer has no match. A
+  stored album row and its full document are surfaced by `/v1/search/album` and `/v1/search`.
+- **Pre-seeded / batch path** (`supplementary.py enrich`, `seed`, `apply`, `enrich-album`,
+  `search-album`, `backfill`, `list-albums`): resolves tracks/albums against Deezer (primary),
+  iTunes (cross-check and fallback), and MusicBrainz WS/2 recording/artist search. It writes a
+  small `supplementary.sqlite` whose `tracks`, `albums`, and `artists` tables mirror
+  `search_index.py`, plus synthetic `album_docs` / `artist_docs`, `album_sources` (completeness
+  state) and `/v1/ids` keys. `backfill` re-enriches albums already stored by older single-track
+  entries; it sleeps `BACKFILL_DELAY` (default 0.5 s) between albums and `API_MIN_INTERVAL`
+  (default 0.15 s) between requests, for gentle keyless-API use.
   - With a full upstream build, set `SUPPLEMENTARY_DB=/path/to/supplementary.sqlite` when
     `search_index.py` runs (or call `supplementary.py apply --origin-dir <out>`): rows are merged
     into `artists.sqlite`/`albums.sqlite`/`tracks.sqlite`, docs into `docs.sqlite`, and ISRC/Deezer
@@ -63,10 +75,11 @@ Deezer-derived convention (`eeeeeeee-eeee-eeee-eeee-ee2469941485` for recording/
 | Kind | Pattern | Example |
 |---|---|---|
 | Deezer recording | `eeeeeeee-eeee-eeee-eeee-ee` + 10-digit Deezer track ID | `eeeeeeee-eeee-eeee-eeee-ee1196456962` |
-| Deezer release group / album | `bbbbbbbb-bbbb-bbbb-bbbb-bbb` + 9-digit Deezer album ID | `bbbbbbbb-bbbb-bbbb-bbbb-bbb197427952` |
-| Deezer release | `dddddddd-dddd-dddd-dddd-ddd` + 9-digit Deezer album ID | `dddddddd-dddd-dddd-dddd-ddd197427952` |
+| Deezer release group / album (IDs < 1e9) | `bbbbbbbb-bbbb-bbbb-bbbb-bbb` + 9-digit Deezer album ID | `bbbbbbbb-bbbb-bbbb-bbbb-bbb197427952` |
+| Deezer release group / album (IDs >= 1e9) | `bbbbbbbb-bbbb-bbbb-bbbb-bb` + 10-digit Deezer album ID | `bbbbbbbb-bbbb-bbbb-bbbb-bb1234567890` |
+| Deezer release | `dddddddd-dddd-dddd-dddd-ddd` + 9-digit (or `dd` + 10-digit) album ID | `dddddddd-dddd-dddd-dddd-ddd197427952` |
 | Deezer release track | `cccccccc-cccc-cccc-cccc-cc` + 10-digit Deezer track ID | `cccccccc-cccc-cccc-cccc-cc1196456962` |
-| Deezer artist | `aaaaaaaa-aaaa-aaaa-aaaa-aaa` + 9-digit Deezer artist ID | `aaaaaaaa-aaaa-aaaa-aaaa-aaa052631942` |
+| Deezer artist | `aaaaaaaa-aaaa-aaaa-aaaa-aaa` + 9-digit (or `aa` + 10-digit) artist ID | `aaaaaaaa-aaaa-aaaa-aaaa-aaa052631942` |
 | iTunes recording | `ffffffff-ffff-ffff-ffff-ff` + 10-digit iTunes track ID | `ffffffff-ffff-ffff-ffff-ff1547367045` |
 | iTunes collection / album | `fbfbfbfb-fbfb-fbfb-fbfb-fb` + 10-digit iTunes collection ID | `fbfbfbfb-fbfb-fbfb-fbfb-fb1547367042` |
 | iTunes artist | `fafafafa-fafa-fafa-fafa-fa` + 10-digit iTunes artist ID | `fafafafa-fafa-fafa-fafa-fa0000000042` |
@@ -78,10 +91,16 @@ Rules:
   the album page has metadata). Real artist MBIDs are used when MusicBrainz resolves the artist.
 - Deezer wins over iTunes when both match, because Deezer exposes ISRC, UPC, label and album
   dates. iTunes fills gaps or provides the entry when Deezer misses.
-- All IDs are lowercase UUID strings. The IDs are stored in the supplementary search tables and
-  returned by `/v1/search*`, `/v1/ids`, and the synthetic album/artist documents.
+- All IDs are lowercase UUID strings; the last UUID group is always 12 hex characters. Deezer
+  album/artist IDs are 9 digits historically but can be 10 digits now, so the last group uses a
+  three-letter prefix for 9-digit IDs and a two-letter prefix for 10-digit IDs (the decoder tells
+  them apart by whether the third character is a letter). The IDs are stored in the supplementary
+  search tables and returned by `/v1/search*`, `/v1/ids`, and the synthetic album/artist documents.
+- Multi-track album documents carry every track in release order (including per-track artist
+  credits when the track artist differs from the album artist) and each album track gets an
+  `isrc:<code>` → recording/album/artist mapping in `/v1/ids` when Deezer supplies it.
 - Synthetic albums have a matching `/v1/album/<id>` document with release status `Official`,
-  one release track, label/covers from the source, and links back to the source.
+  the full tracklist, label/covers from the source, and links back to the source.
 - `/v1/ids` maps `isrc:<code>`, `deezer-album:<id>`, and `deezer-artist:<id>` to these IDs.
 
 ## Deployment (hybrid origin on a small host)
