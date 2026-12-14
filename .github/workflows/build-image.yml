@@ -113,6 +113,8 @@ jobs:
           set -euo pipefail
           tag="${TAG#v}"
           test -n "$tag"
+          cd digests
+          ls -la
           docker buildx imagetools create \
             --tag "${IMAGE}:${tag}" \
             --tag "${IMAGE}:latest" \
