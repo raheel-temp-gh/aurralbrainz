@@ -19,8 +19,10 @@ jobs:
       matrix:
         include:
           - platform: linux/amd64
+            arch: amd64
             runner: ubuntu-latest
           - platform: linux/arm64
+            arch: arm64
             runner: ubuntu-24.04-arm
     runs-on: ${{ matrix.runner }}
     steps:
@@ -83,7 +85,7 @@ jobs:
 
       - uses: actions/upload-artifact@v7
         with:
-          name: digest-${{ matrix.platform }}
+          name: digest-${{ matrix.arch }}
           path: "${{ runner.temp }}/digests/*"
           if-no-files-found: error
 
