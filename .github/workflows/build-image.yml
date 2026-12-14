@@ -4,6 +4,11 @@ on:
   push:
     tags: ["v*-aurral.*"]
   workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing v*-aurral.* tag to build and publish"
+        required: true
+        type: string
 
 permissions:
   contents: read
@@ -15,6 +20,8 @@ concurrency:
 
 jobs:
   build:
+    outputs:
+      tag: ${{ steps.v.outputs.tag }}
     strategy:
       matrix:
         include:
@@ -28,13 +35,18 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ github.event.inputs.ref || github.ref }}
+          ref: ${{ github.event.inputs.tag || github.ref }}
           fetch-depth: 0
 
       - name: Resolve version
         id: v
         run: |
-          raw="${GITHUB_REF_NAME#v}"
+          ref="${{ github.event.inputs.tag || github.ref_name }}"
+          raw="${ref#v}"
+          case "$raw" in
+            *-aurral.*) ;;
+            *) echo "ref must be a v*-aurral.* tag (got ${ref})" >&2; exit 1 ;;
+          esac
           echo "tag=${raw}" >> "$GITHUB_OUTPUT"
           echo "upstream=${raw%%-aurral.*}" >> "$GITHUB_OUTPUT"
           echo "short=${GITHUB_SHA::7}" >> "$GITHUB_OUTPUT"
@@ -93,7 +105,14 @@ jobs:
   publish:
     needs: build
     runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
     steps:
+      - name: Read tag
+        id: meta
+        run: |
+          raw="${{ github.event.inputs.tag || github.ref_name }}"
+          echo "tag=${raw#v}" >> "$GITHUB_OUTPUT"
       - uses: actions/download-artifact@v8
         with:
           path: digests
@@ -108,7 +127,7 @@ jobs:
       - name: Publish multi-arch image
         env:
           IMAGE: ghcr.io/${{ github.repository }}
-          TAG: ${{ github.ref_name }}
+          TAG: ${{ needs.build.outputs.tag }}
         run: |
           set -euo pipefail
           tag="${TAG#v}"
