@@ -21,12 +21,15 @@ const SEARCH_CACHE_CONTROL = `public, max-age=${MAX_AGE}, stale-while-revalidate
 const NOT_FOUND_CACHE_CONTROL = "public, max-age=300";
 const UPSTREAM_TIMEOUT_MS = Number.parseInt(process.env.UPSTREAM_TIMEOUT_MS || "15000", 10);
 const DEFAULT_UPSTREAM_UA = process.env.UPSTREAM_USER_AGENT || "Aurral/3.4.0";
+const ENV_FALLBACK_SYNC_WAIT_MS = Number.parseInt(process.env.FALLBACK_SYNC_WAIT_MS || "2500", 10);
+const DEFAULT_FALLBACK_SYNC_WAIT_MS = Number.isFinite(ENV_FALLBACK_SYNC_WAIT_MS) && ENV_FALLBACK_SYNC_WAIT_MS >= 0 ? ENV_FALLBACK_SYNC_WAIT_MS : 2500;
 const ID_KEY = /^(?:isrc:[A-Z0-9]{12}|deezer-(?:album|artist):\d{1,20})$/;
 
 export type HybridOptions = {
   upstreamBaseUrl: string;
   supplementaryPath: string;
   fallbackEnabled?: boolean;
+  fallbackSyncWaitMs?: number;
   rateLimitPerMin?: number;
 };
 
@@ -35,6 +38,13 @@ type UpstreamResponse = {
   headers: Headers;
   body: Buffer;
 };
+
+function delay(ms: number): Promise<void> {
+  return new Promise((resolve) => {
+    const timer = setTimeout(resolve, ms);
+    (timer as { unref?: () => void }).unref?.();
+  });
+}
 
 function parseLimit(raw: string | null, fallback = DEFAULT_LIMIT): number {
   const parsed = Number.parseInt(raw ?? "", 10);
@@ -121,6 +131,7 @@ export function createHybridHandler(options: HybridOptions) {
   const db = openSupplementaryDb(options.supplementaryPath);
   const upstreamBase = options.upstreamBaseUrl.replace(/\/+$/, "");
   const fallbackEnabled = options.fallbackEnabled !== false;
+  const fallbackSyncWaitMs = Math.max(0, options.fallbackSyncWaitMs ?? DEFAULT_FALLBACK_SYNC_WAIT_MS);
   const limitPerMin = options.rateLimitPerMin ?? 600;
   const buckets = new Map<string, { count: number; resetAt: number }>();
 
@@ -193,20 +204,21 @@ export function createHybridHandler(options: HybridOptions) {
     });
 
     let local = localMatches();
-    if (fallbackEnabled && kind !== "labels" && local.artists.length + local.albums.length + local.tracks.length === 0) {
-      try {
+    const fallbackKind = kind === "tracks" || kind === "albums" || kind === "unified";
+    if (fallbackEnabled && fallbackKind && local.artists.length + local.albums.length + local.tracks.length === 0) {
+      const enrichment = (async () => {
         if (kind === "albums") {
           await fallbackEnrichQuery(db, rawQuery, "albums", artist);
         } else if (kind === "unified") {
           await fallbackEnrichQuery(db, rawQuery, "tracks", artist);
-          local = localMatches();
-          if (local.albums.length === 0) await fallbackEnrichQuery(db, rawQuery, "albums", artist);
+          if (localMatches().albums.length === 0) await fallbackEnrichQuery(db, rawQuery, "albums", artist);
         } else {
-          await fallbackEnrichQuery(db, rawQuery, kind, artist);
+          await fallbackEnrichQuery(db, rawQuery, "tracks", artist);
         }
-      } catch {
+      })().catch(() => {
         // A fallback failure must never fail the upstream search path.
-      }
+      });
+      await Promise.race([enrichment, delay(fallbackSyncWaitMs)]);
       local = localMatches();
     }
 

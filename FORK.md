@@ -56,11 +56,17 @@ as the authority when the recording exists there.
   serves the upstream origin through the fork's own `origin/hybrid.ts` and merges local
   supplementary matches, IDs, album docs, and artist album/track lists into the responses. This
   is the deployment for hosts that cannot run the MusicBrainz mirror + DuckDB build.
-  - `FALLBACK_ENABLED=1` (default) runs `origin/fallback.ts` when a search query has no local
-    supplementary match: it queries Deezer, then iTunes, then MusicBrainz WS/2, stores any
-    matcher into `supplementary.sqlite`, and repeats the search. Positive and negative results
-    are cached in `enrichment_cache` (24 h / 6 h) so repeat searches do not hit the network.
-    Set `FALLBACK_ENABLED=0` for a strictly pre-seeded catalogue.
+  - `FALLBACK_ENABLED=1` (default) runs `origin/fallback.ts` when a track, album, or unified
+    search has no local supplementary match: it queries Deezer, then iTunes, then MusicBrainz
+    WS/2, stores any matcher into `supplementary.sqlite`, and repeats the search. Positive and
+    negative results are cached in `enrichment_cache` (24 h / 6 h) so repeat searches do not hit
+    the network. Artist-search misses (`/v1/search/artist`) and labels never trigger inline
+    enrichment. Set `FALLBACK_ENABLED=0` to disable query-time enrichment entirely as an instant
+    rollback to a strictly pre-seeded catalogue.
+  - Synchronous fallback is capped by `FALLBACK_SYNC_WAIT_MS` (default 2500 ms): fast matches
+    merge into the response; slower enrichment keeps running in the background and lands in
+    `supplementary.sqlite` for subsequent requests, keeping responses under Aurral's 8 s metadata
+    timeout (library scans send many unmatched artist/album queries).
   - `SUPPLEMENTARY_DB` defaults to `<DATA_DIR>/supplementary.sqlite`.
   - `UPSTREAM_USER_AGENT` defaults to `Aurral/3.4.0` when the client User-Agent is not
     `Aurral/...` (data.aurral.org's edge requires that prefix).
