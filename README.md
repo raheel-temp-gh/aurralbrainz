@@ -148,11 +148,13 @@ In Aurral, open Settings, search for **Metadata**, and enter your hostname in **
 ## Fork extension: multi-source catalogue and listener floor
 
 This fork is documented in [`FORK.md`](FORK.md). In short: `TRACK_MIN_LISTENERS` defaults to
-`0` and is configurable via the environment, `aurral_data/supplementary.py` adds keyless Deezer
-and iTunes Search catalogue entries with deterministic synthetic IDs, full parent-album tracklists
-and album-name search entries, and the origin can run in hybrid mode (`UPSTREAM_BASE_URL=...`)
-to merge those entries into upstream results on a host too small for the full MusicBrainz mirror
-build. The HTTP API stays 100% compatible with upstream.
+`0` and is configurable via the environment, `aurral_data/supplementary.py` adds keyless Deezer,
+iTunes Search, and (via the hybrid origin's query-time fallback) YouTube Music catalogue entries
+with deterministic synthetic IDs, full parent-album tracklists, album-name search entries, and a
+transactional `cleanup` subcommand for removing wrong/junk entries with a backup, and the origin
+can run in hybrid mode (`UPSTREAM_BASE_URL=...`) to merge those entries into upstream results on
+a host too small for the full MusicBrainz mirror build. The HTTP API stays 100% compatible with
+upstream.
 
 ## Credits
 

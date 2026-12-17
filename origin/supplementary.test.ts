@@ -6,6 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, it } from "node:test";
 import { createHybridHandler } from "./hybrid.ts";
+import { parseYtmusicSongs } from "./fallback.ts";
 import {
   buildSupplementaryDocs,
   deezerAlbumId,
@@ -22,6 +23,9 @@ import {
   storeSupplementaryEntry,
   type ResolvedAlbum,
   type SupplementaryEntry,
+  ytmusicAlbumId,
+  ytmusicArtistId,
+  ytmusicRecordingId,
 } from "./supplementary.ts";
 
 const cleanup: (() => void)[] = [];
@@ -67,6 +71,61 @@ describe("supplementary id convention", () => {
     assert.equal(itunesAlbumId(1707227292), "fbfbfbfb-fbfb-fbfb-fbfb-fb1707227292");
     assert.equal(deezerAlbumId(1234567890), "bbbbbbbb-bbbb-bbbb-bbbb-bb1234567890");
     assert.throws(() => deezerAlbumId(12345678901));
+    assert.equal(ytmusicRecordingId("KuV_hZlDg-U"), "99999999-9999-0000-ab95-fa16650e0fd4");
+    assert.equal(ytmusicAlbumId("KuV_hZlDg-U"), "99999999-9998-0000-ab95-fa16650e0fd4");
+    assert.equal(ytmusicArtistId("KuV_hZlDg-U"), "99999999-9997-0000-ab95-fa16650e0fd4");
+    assert.throws(() => ytmusicRecordingId("bad id"));
+  });
+});
+
+describe("youtube music fallback search", () => {
+  it("parses song rows with artist, album, duration, video id and thumbnail", () => {
+    const payload = {
+      contents: {
+        musicResponsiveListItemRenderer: {
+          flexColumns: [
+            {
+              musicResponsiveListItemFlexColumnRenderer: {
+                text: {
+                  runs: [
+                    {
+                      text: "Save Me From Myself",
+                      navigationEndpoint: { watchEndpoint: { videoId: "KuV_hZlDg-U" } },
+                    },
+                  ],
+                },
+              },
+            },
+            {
+              musicResponsiveListItemFlexColumnRenderer: {
+                text: { runs: [{ text: "Riley Hollow • Hollow • 2:45" }] },
+              },
+            },
+          ],
+          playlistItemData: { videoId: "KuV_hZlDg-U" },
+          thumbnail: {
+            musicThumbnailRenderer: {
+              thumbnail: {
+                thumbnails: [
+                  { url: "https://example.test/small.jpg", width: 60 },
+                  { url: "https://example.test/large.jpg", width: 544 },
+                ],
+              },
+            },
+          },
+        },
+      },
+    };
+    assert.deepEqual(parseYtmusicSongs(payload), [
+      {
+        videoId: "KuV_hZlDg-U",
+        title: "Save Me From Myself",
+        artist: "Riley Hollow",
+        album: "Hollow",
+        durationMs: 165000,
+        cover: "https://example.test/large.jpg",
+      },
+    ]);
   });
 });
 
@@ -89,6 +148,48 @@ describe("supplementary sqlite store", () => {
     assert.equal((ids as Record<string, { recordingId: string | null }>)["isrc:USXB22100001"]?.recordingId, entry.recordingId);
     const { albumDoc } = buildSupplementaryDocs(entry);
     assert.equal((albumDoc.releases as Array<{ tracks: Array<{ recordingId: string }> }>)[0]?.tracks[0]?.recordingId, entry.recordingId);
+  });
+
+  it("stores a YouTube Music synthetic entry with its video lookup key", () => {
+    const dir = mkdtempSync(join(tmpdir(), "aurral-supp-test-"));
+    cleanup.push(() => rmSync(dir, { recursive: true, force: true }));
+    const db = openSupplementaryDb(join(dir, "supplementary.sqlite"));
+    cleanup.push(() => db.close());
+    const entry = sampleEntry({
+      recordingId: ytmusicRecordingId("KuV_hZlDg-U"),
+      title: "Save Me From Myself",
+      artistId: ytmusicArtistId("KuV_hZlDg-U"),
+      artistName: "Riley Hollow",
+      albumId: ytmusicAlbumId("KuV_hZlDg-U"),
+      albumTitle: "Hollow",
+      albumType: "Album",
+      cover: "https://i.ytimg.com/vi/KuV_hZlDg-U/hqdefault.jpg",
+      durationMs: 165000,
+      releaseDate: null,
+      genre: null,
+      label: null,
+      syntheticArtist: true,
+      hasSyntheticAlbum: true,
+      sources: ["ytmusic"],
+      isrc: null,
+      deezerTrackId: null,
+      deezerAlbumId: null,
+      deezerArtistId: null,
+      itunesTrackId: null,
+      itunesCollectionId: null,
+      itunesArtistId: null,
+      musicbrainzRecording: false,
+      ytmusicVideoId: "KuV_hZlDg-U",
+    });
+    storeSupplementaryEntry(db, entry);
+    assert.equal(searchSupplementaryTracks(db, "Save Me From Myself Riley Hollow", 24)[0]?.recordingId, entry.recordingId);
+    const doc = JSON.parse(getSupplementaryDoc(db, "album", entry.albumId) ?? "{}") as {
+      links?: Array<{ type: string; target: string }>;
+    };
+    assert.equal(doc.links?.[0]?.type, "ytmusic");
+    assert.equal(doc.links?.[0]?.target, "https://music.youtube.com/watch?v=KuV_hZlDg-U");
+    const ids = lookupSupplementaryIds(db, ["ytmusic-video:KuV_hZlDg-U"]);
+    assert.equal((ids as Record<string, { recordingId: string | null }>)["ytmusic-video:KuV_hZlDg-U"]?.recordingId, entry.recordingId);
   });
 
   it("stores a full album tracklist and upgrades a single-track album", () => {

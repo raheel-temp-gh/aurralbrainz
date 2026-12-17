@@ -282,5 +282,87 @@ class EnrichStoreTest(unittest.TestCase):
         return Path(self.tmp.name) / "supplementary.sqlite"
 
 
+class CleanupTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.db_path = Path(self.tmp.name) / "supplementary.sqlite"
+        db = supplementary.open_db(self.db_path)
+        track_id = "eeeeeeee-eeee-eeee-eeee-ee0000000001"
+        album_id = "bbbbbbbb-bbbb-bbbb-bbbb-bbb000000001"
+        artist_id = "aaaaaaaa-aaaa-aaaa-aaaa-aaa000000001"
+        db.execute(
+            "INSERT INTO artists (id, name, name_key, sort_name, folded) VALUES (?, ?, ?, ?, ?)",
+            (artist_id, "Junk Artist", "junkartist", "Junk Artist", ""),
+        )
+        db.execute("INSERT INTO artist_docs (id, doc) VALUES (?, ?)", (artist_id, "{}"))
+        db.execute(
+            "INSERT INTO albums (id, title, title_key, artist_id, artist_name) VALUES (?, ?, ?, ?, ?)",
+            (album_id, "Junk Album", "junkalbum", artist_id, "Junk Artist"),
+        )
+        db.execute("INSERT INTO album_docs (id, doc) VALUES (?, ?)", (album_id, "{}"))
+        db.execute(
+            "INSERT INTO album_sources (album_id, source, track_count, complete, updated_at) VALUES (?, ?, 1, 1, 1)",
+            (album_id, "deezer"),
+        )
+        db.execute(
+            "INSERT INTO tracks (id, title, title_key, artist_id, artist_name, album_id, album_title) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (track_id, "Junk Track", "junktrack", artist_id, "Junk Artist", album_id, "Junk Album"),
+        )
+        db.execute(
+            "INSERT INTO track_sources (recording_id, artist, title, album, sources, updated_at) VALUES (?, ?, ?, ?, ?, 1)",
+            (track_id, "Junk Artist", "Junk Track", "Junk Album", '{"sources":["deezer"]}'),
+        )
+        db.execute(
+            "INSERT INTO ids (key, recording, album, artist) VALUES (?, ?, ?, ?)",
+            (
+                "isrc:USXB22100001",
+                supplementary._uuid_blob(track_id),
+                supplementary._uuid_blob(album_id),
+                supplementary._uuid_blob(artist_id),
+            ),
+        )
+        db.execute("INSERT INTO enrichment_cache (query_key, resolved, expires_at) VALUES (?, 1, 9999999999)", ("tracks:junk:",))
+        db.commit()
+        db.close()
+
+    def test_backup_and_transactional_cleanup_of_album(self):
+        backup = Path(self.tmp.name) / "supplementary.sqlite.pre-cleanup.bak"
+        db = supplementary.open_db(self.db_path)
+        self.addCleanup(db.close)
+        album_id = "bbbbbbbb-bbbb-bbbb-bbbb-bbb000000001"
+        summary = supplementary.cleanup_entries(
+            db,
+            album_ids=[album_id],
+            cache_keys=["tracks:junk:"],
+            backup_path=backup,
+        )
+        self.assertTrue(backup.exists())
+        self.assertEqual(summary["deleted"]["tracks"], 1)
+        self.assertEqual(summary["deleted"]["albums"], 1)
+        self.assertEqual(summary["deleted"]["artists"], 0)
+        self.assertEqual(summary["deleted"]["ids"], 1)
+        self.assertEqual(summary["deleted"]["enrichment_cache"], 1)
+        for table in ("albums", "album_docs", "album_sources", "tracks", "track_sources", "ids", "enrichment_cache"):
+            self.assertEqual(db.execute(f"SELECT count(*) FROM {table}").fetchone()[0], 0, table)
+        self.assertEqual(db.execute("SELECT count(*) FROM artists").fetchone()[0], 1)
+        backup_db = sqlite3.connect(backup)
+        self.assertEqual(backup_db.execute("SELECT count(*) FROM tracks").fetchone()[0], 1)
+        backup_db.close()
+
+    def test_dry_run_leaves_database_untouched(self):
+        db = supplementary.open_db(self.db_path)
+        self.addCleanup(db.close)
+        summary = supplementary.cleanup_entries(
+            db,
+            artist_names=["Junk Artist"],
+            dry_run=True,
+        )
+        self.assertTrue(summary["dry_run"])
+        self.assertEqual(summary["targets"]["tracks"], ["eeeeeeee-eeee-eeee-eeee-ee0000000001"])
+        self.assertEqual(db.execute("SELECT count(*) FROM artists").fetchone()[0], 1)
+        self.assertEqual(db.execute("SELECT count(*) FROM tracks").fetchone()[0], 1)
+
+
 if __name__ == "__main__":
     unittest.main()

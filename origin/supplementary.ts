@@ -29,6 +29,7 @@ export type SupplementaryEntry = {
   itunesCollectionId: number | null;
   itunesArtistId: number | null;
   musicbrainzRecording: boolean;
+  ytmusicVideoId?: string | null;
 };
 
 export type SearchArtist = {
@@ -180,6 +181,28 @@ export const itunesAlbumId = (collectionId: number | string): string =>
   `fbfbfbfb-fbfb-fbfb-fbfb-fb${digitId(collectionId, 10, "iTunes collection")}`;
 export const itunesArtistId = (artistId: number | string): string =>
   `fafafafa-fafa-fafa-fafa-fa${digitId(artistId, 10, "iTunes artist")}`;
+
+const YTMUSIC_VIDEO_ID = /^[A-Za-z0-9_-]{11}$/;
+const YTMUSIC_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-";
+
+function ytmusicSuffix(videoId: string): string {
+  if (!YTMUSIC_VIDEO_ID.test(videoId)) throw new Error(`YouTube Music video id ${videoId} is invalid`);
+  let value = 0n;
+  for (const character of videoId) {
+    value = (value << 6n) | BigInt(YTMUSIC_ALPHABET.indexOf(character));
+  }
+  return `000${value.toString(16).padStart(17, "0")}`;
+}
+
+function ytmusicId(videoId: string, kind: "track" | "album" | "artist"): string {
+  const suffix = ytmusicSuffix(videoId);
+  const group = kind === "track" ? "9999" : kind === "album" ? "9998" : "9997";
+  return `99999999-${group}-${suffix.slice(0, 4)}-${suffix.slice(4, 8)}-${suffix.slice(8, 20)}`;
+}
+
+export const ytmusicRecordingId = (videoId: string): string => ytmusicId(videoId, "track");
+export const ytmusicAlbumId = (videoId: string): string => ytmusicId(videoId, "album");
+export const ytmusicArtistId = (videoId: string): string => ytmusicId(videoId, "artist");
 
 export function normalizeText(text: string | null | undefined): string {
   return (text ?? "")
@@ -487,7 +510,7 @@ function blobToUuid(value: SQLOutputValue | undefined): string | null {
 }
 
 export function lookupSupplementaryIds(db: DatabaseSync, keys: string[]) {
-  const allowed = keys.filter((key) => /^(?:isrc:[A-Z0-9]{12}|deezer-(?:album|artist):\d{1,20})$/.test(key));
+  const allowed = keys.filter((key) => /^(?:isrc:[A-Z0-9]{12}|deezer-(?:album|artist):\d{1,20}|ytmusic-video:[A-Za-z0-9_-]{11})$/.test(key));
   if (allowed.length === 0) return {};
   const placeholders = allowed.map(() => "?").join(", ");
   const rows = db
@@ -529,6 +552,7 @@ export function buildSupplementaryDocs(entry: SupplementaryEntry): { albumDoc: R
   const links: Array<{ type: string; target: string }> = [];
   if (entry.deezerTrackId) links.push({ type: "deezer", target: `https://www.deezer.com/track/${entry.deezerTrackId}` });
   if (entry.itunesTrackId) links.push({ type: "itunes", target: `https://music.apple.com/song/${entry.itunesTrackId}` });
+  if (entry.ytmusicVideoId) links.push({ type: "ytmusic", target: `https://music.youtube.com/watch?v=${entry.ytmusicVideoId}` });
   const releaseId = entry.deezerAlbumId
     ? deezerReleaseId(entry.deezerAlbumId)
     : entry.itunesCollectionId
@@ -721,6 +745,14 @@ export function storeSupplementaryEntry(db: DatabaseSync, entry: SupplementaryEn
       artistBlob,
     );
   }
+  if (entry.ytmusicVideoId) {
+    db.prepare("INSERT OR REPLACE INTO ids (key, recording, album, artist) VALUES (?, ?, ?, ?)").run(
+      `ytmusic-video:${entry.ytmusicVideoId}`,
+      recordingBlob,
+      albumBlob,
+      artistBlob,
+    );
+  }
   db.prepare(
     "INSERT OR REPLACE INTO track_sources (recording_id, artist, title, album, sources, updated_at) VALUES (?, ?, ?, ?, ?, ?)",
   ).run(
@@ -736,6 +768,7 @@ export function storeSupplementaryEntry(db: DatabaseSync, entry: SupplementaryEn
       itunes_track_id: entry.itunesTrackId,
       itunes_collection_id: entry.itunesCollectionId,
       musicbrainz_recording: entry.musicbrainzRecording,
+      ytmusic_video_id: entry.ytmusicVideoId ?? null,
     }),
     Math.floor(Date.now() / 1000),
   );

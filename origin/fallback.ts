@@ -17,12 +17,25 @@ import {
   type ResolvedAlbum,
   type SupplementaryEntry,
   type SupplementaryKind,
+  ytmusicAlbumId,
+  ytmusicArtistId,
+  ytmusicRecordingId,
 } from "./supplementary.ts";
 
 const DEEZER_API = "https://api.deezer.com";
 const ITUNES_API = "https://itunes.apple.com/search";
 const MUSICBRAINZ_API = "https://musicbrainz.org/ws/2";
+const YTMUSIC_API = "https://music.youtube.com/youtubei/v1";
+const YTMUSIC_CLIENT_NAME = "WEB_REMIX";
+const YTMUSIC_CLIENT_VERSION = process.env.YTMUSIC_CLIENT_VERSION || "1.20241127.01.00";
+const YTMUSIC_LANG = process.env.YTMUSIC_LANG || "en";
+const YTMUSIC_REGION = process.env.YTMUSIC_REGION || "US";
+const YTMUSIC_SONGS_PARAMS = "EgWKAQIIAWoMEAkQAxAEEAUQChAQ";
+const YTMUSIC_ENABLED = process.env.YTMUSIC_FALLBACK_ENABLED !== "0";
 const USER_AGENT = process.env.SUPPLEMENTARY_UA || "AurralBrainzFork/0.1 (https://github.com/raheel-temp-gh/aurralbrainz)";
+const YTMUSIC_UA =
+  process.env.YTMUSIC_USER_AGENT ||
+  "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Safari/537.36";
 const REQUEST_TIMEOUT_MS = Number.parseInt(process.env.FALLBACK_TIMEOUT_MS || "6000", 10);
 const POLITE_DELAY_MS = Number.parseInt(process.env.API_MIN_INTERVAL_MS || "150", 10);
 const MAX_CANDIDATES = 2;
@@ -297,6 +310,8 @@ function scoreAlbumMatch(title: string, artist: string, query: string): number {
   const queryN = normalizeText(query);
   let score = 0;
   if (titleN === queryN) score += 20;
+  else if (titleN && queryN.startsWith(titleN)) score += 12;
+  else if (titleN && queryN.includes(titleN)) score += 10;
   else if (titleN.startsWith(queryN)) score += 10;
   else if (queryN && titleN.includes(queryN)) score += 6;
   if (artistN && queryN && queryN.includes(artistN)) score += 4;
@@ -547,6 +562,232 @@ export async function resolveMbArtist(name: string): Promise<{ id: string; name:
   return { id: asString(artist.id), name: asString(artist.name) || name };
 }
 
+export type YtmusicTrack = {
+  videoId: string;
+  title: string;
+  artist: string;
+  album: string;
+  durationMs: number | null;
+  cover: string | null;
+};
+
+const YTMUSIC_VIDEO_ID = /^[A-Za-z0-9_-]{11}$/;
+
+function parseYtmusicDuration(text: string): number | null {
+  const match = /^(?:(\d{1,2}):)?(\d{1,2}):(\d{2})$/.exec(text.trim());
+  if (!match) return null;
+  const hours = Number(match[1] || 0);
+  const minutes = Number(match[2]);
+  const seconds = Number(match[3]);
+  if (minutes > 59 || seconds > 59) return null;
+  return ((hours * 60 + minutes) * 60 + seconds) * 1000;
+}
+
+function collectYtmusicRenderers(node: unknown, output: Record<string, unknown>[]): void {
+  if (Array.isArray(node)) {
+    for (const item of node) collectYtmusicRenderers(item, output);
+    return;
+  }
+  if (!node || typeof node !== "object") return;
+  const record = node as Record<string, unknown>;
+  const renderer = asRecord(record.musicResponsiveListItemRenderer);
+  if (Object.keys(renderer).length > 0) output.push(renderer);
+  for (const value of Object.values(record)) collectYtmusicRenderers(value, output);
+}
+
+function ytmusicColumnText(renderer: Record<string, unknown>, index: number): string {
+  const columns = Array.isArray(renderer.flexColumns) ? (renderer.flexColumns as Record<string, unknown>[]) : [];
+  const column = asRecord(columns[index]);
+  const wrap = asRecord(column.musicResponsiveListItemFlexColumnRenderer);
+  const text = asRecord(wrap.text);
+  const runs = Array.isArray(text.runs) ? (text.runs as Record<string, unknown>[]) : [];
+  return runs.map((run) => asString(run.text)).join("").trim();
+}
+
+function findYtmusicVideoId(node: unknown): string | null {
+  if (Array.isArray(node)) {
+    for (const item of node) {
+      const found = findYtmusicVideoId(item);
+      if (found) return found;
+    }
+    return null;
+  }
+  if (!node || typeof node !== "object") return null;
+  const record = node as Record<string, unknown>;
+  const direct = asString(record.videoId);
+  if (YTMUSIC_VIDEO_ID.test(direct)) return direct;
+  const endpoint = asRecord(record.watchEndpoint);
+  const watchId = asString(endpoint.videoId);
+  if (YTMUSIC_VIDEO_ID.test(watchId)) return watchId;
+  for (const value of Object.values(record)) {
+    const found = findYtmusicVideoId(value);
+    if (found) return found;
+  }
+  return null;
+}
+
+function ytmusicThumbnail(node: Record<string, unknown>): string | null {
+  let best: { url: string; width: number } | null = null;
+  const visit = (value: unknown): void => {
+    if (Array.isArray(value)) {
+      for (const item of value) visit(item);
+      return;
+    }
+    if (!value || typeof value !== "object") return;
+    const record = value as Record<string, unknown>;
+    if (typeof record.url === "string" && record.url) {
+      const width = typeof record.width === "number" ? record.width : 0;
+      if (!best || width >= best.width) best = { url: record.url, width };
+    }
+    for (const nested of Object.values(record)) visit(nested);
+  };
+  const thumbnail = asRecord(node.thumbnail);
+  if (Object.keys(thumbnail).length > 0) visit(thumbnail);
+  return best ? (best as { url: string; width: number }).url : null;
+}
+
+export function parseYtmusicSongs(payload: unknown): YtmusicTrack[] {
+  const renderers: Record<string, unknown>[] = [];
+  collectYtmusicRenderers(asRecord(payload).contents, renderers);
+  const results: YtmusicTrack[] = [];
+  const seen = new Set<string>();
+  for (const renderer of renderers) {
+    const title = ytmusicColumnText(renderer, 0);
+    const subtitle = ytmusicColumnText(renderer, 1);
+    const playlist = asRecord(renderer.playlistItemData);
+    const videoId = asString(playlist.videoId) || findYtmusicVideoId(renderer) || "";
+    if (!title || !subtitle || !YTMUSIC_VIDEO_ID.test(videoId) || seen.has(videoId)) continue;
+    const parts = subtitle
+      .split(/\s*•\s*/)
+      .map((part) => part.trim())
+      .filter(Boolean);
+    if (parts.length < 2) continue;
+    const durationMs = parseYtmusicDuration(parts[parts.length - 1]);
+    const metadata = durationMs === null ? parts : parts.slice(0, -1);
+    const artist = metadata[0] || "";
+    const album = metadata.slice(1).join(" • ");
+    if (!artist) continue;
+    seen.add(videoId);
+    results.push({
+      videoId,
+      title,
+      artist,
+      album,
+      durationMs,
+      cover: ytmusicThumbnail(renderer),
+    });
+  }
+  return results;
+}
+
+async function ytmusicRequest(endpoint: string, payload: Record<string, unknown>): Promise<Record<string, unknown> | null> {
+  if (!YTMUSIC_ENABLED) return null;
+  const wait = POLITE_DELAY_MS - (Date.now() - lastRequestAt);
+  if (wait > 0) await new Promise((resolve) => setTimeout(resolve, wait));
+  lastRequestAt = Date.now();
+  try {
+    const response = await fetch(`${YTMUSIC_API}/${endpoint}?prettyPrint=false`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "User-Agent": YTMUSIC_UA,
+        Accept: "application/json",
+        "Accept-Language": "en-US,en;q=0.5",
+        "X-YouTube-Client-Name": "67",
+        "X-YouTube-Client-Version": YTMUSIC_CLIENT_VERSION,
+        Origin: "https://music.youtube.com",
+        Referer: "https://music.youtube.com/",
+      },
+      body: JSON.stringify({
+        context: {
+          client: {
+            clientName: YTMUSIC_CLIENT_NAME,
+            clientVersion: YTMUSIC_CLIENT_VERSION,
+            hl: YTMUSIC_LANG,
+            gl: YTMUSIC_REGION,
+          },
+        },
+        ...payload,
+      }),
+      signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+    });
+    if (!response.ok) return null;
+    return asRecord(await response.json());
+  } catch {
+    return null;
+  }
+}
+
+export async function searchYtmusicSongs(query: string): Promise<YtmusicTrack[]> {
+  const normalized = query.trim();
+  if (!normalized || !YTMUSIC_ENABLED) return [];
+  const payload = await ytmusicRequest("search", { query: normalized, params: YTMUSIC_SONGS_PARAMS });
+  return payload ? parseYtmusicSongs(payload) : [];
+}
+
+export function buildYtmusicEntry(track: YtmusicTrack): SupplementaryEntry {
+  const recordingId = ytmusicRecordingId(track.videoId);
+  const albumTitle = track.album || track.title;
+  const albumType =
+    albumTitle && normalizeText(albumTitle) !== normalizeText(track.title) ? "Album" : "Single";
+  return {
+    recordingId,
+    title: track.title,
+    artistId: ytmusicArtistId(track.videoId),
+    artistName: track.artist,
+    albumId: ytmusicAlbumId(track.videoId),
+    albumTitle,
+    albumType,
+    cover: track.cover,
+    durationMs: track.durationMs,
+    releaseDate: null,
+    genre: null,
+    label: null,
+    syntheticArtist: true,
+    hasSyntheticAlbum: true,
+    sources: ["ytmusic"],
+    isrc: null,
+    deezerTrackId: null,
+    deezerAlbumId: null,
+    deezerArtistId: null,
+    itunesTrackId: null,
+    itunesCollectionId: null,
+    itunesArtistId: null,
+    musicbrainzRecording: false,
+    ytmusicVideoId: track.videoId,
+  };
+}
+
+export async function resolveYtmusic(artist: string, title: string, album: string | null = null): Promise<YtmusicTrack | null> {
+  if (!YTMUSIC_ENABLED) return null;
+  const queries = [`${artist} ${title}`.trim(), `${title} ${artist}`.trim(), album ? `${artist} ${title} ${album}`.trim() : ""]
+    .filter((query, index, all) => query && all.indexOf(query) === index);
+  for (const query of queries) {
+    const candidates = await searchYtmusicSongs(query);
+    let best: { score: number; candidate: YtmusicTrack } | null = null;
+    for (const candidate of candidates.slice(0, 25)) {
+      const { score, ok } = scoreCandidate(candidate.title, candidate.artist, title, artist, album, candidate.album || null);
+      if (!ok) continue;
+      if (!best || score > best.score) best = { score, candidate };
+    }
+    if (best) return best.candidate;
+  }
+  return null;
+}
+
+export async function enrichYtmusicAndStore(
+  db: DatabaseSync,
+  artist: string,
+  title: string,
+  album: string | null = null,
+): Promise<SupplementaryEntry | null> {
+  const track = await resolveYtmusic(artist, title, album);
+  if (!track) return null;
+  const entry = buildYtmusicEntry(track);
+  storeSupplementaryEntry(db, entry);
+  return entry;
+}
+
 export function buildEntry(input: {
   artist: string;
   title: string;
@@ -745,19 +986,35 @@ async function enrichFromQuery(db: DatabaseSync, query: string, artist: string):
 
   try {
     const payload = await musicbrainzGet("recording", { query: `${query} ${artist}`.trim(), limit: "5" });
-    if (!payload) return;
-    const recordings = Array.isArray(payload.recordings) ? (payload.recordings as Record<string, unknown>[]) : [];
-    for (const recording of recordings) {
-      const title = asString(recording.title);
-      const credits = Array.isArray(recording["artist-credit"]) ? (recording["artist-credit"] as Record<string, unknown>[]) : [];
-      const artistName = asString(credits[0]?.name);
-      if (!title || !artistName) continue;
-      if (!tokensInHaystack(`${title} ${artistName}`, tokens)) continue;
-      await enrichAndStore(db, artistName, title, null);
-      break;
+    if (payload) {
+      const recordings = Array.isArray(payload.recordings) ? (payload.recordings as Record<string, unknown>[]) : [];
+      for (const recording of recordings) {
+        const title = asString(recording.title);
+        const credits = Array.isArray(recording["artist-credit"]) ? (recording["artist-credit"] as Record<string, unknown>[]) : [];
+        const artistName = asString(credits[0]?.name);
+        if (!title || !artistName) continue;
+        if (!tokensInHaystack(`${title} ${artistName}`, tokens)) continue;
+        await enrichAndStore(db, artistName, title, null);
+        break;
+      }
     }
   } catch {
-    // MusicBrainz unavailable; leave the query unmatched.
+    // MusicBrainz unavailable; YouTube Music remains.
+  }
+  if (hasSupplementaryMatches(db, "tracks", query, artist)) return;
+
+  if (YTMUSIC_ENABLED) {
+    try {
+      const ytmusicQuery = `${query} ${artist}`.trim();
+      const candidates = await searchYtmusicSongs(ytmusicQuery);
+      for (const candidate of candidates.slice(0, 25)) {
+        if (!tokensInHaystack(`${candidate.title} ${candidate.artist}`, tokens)) continue;
+        storeSupplementaryEntry(db, buildYtmusicEntry(candidate));
+        if (hasSupplementaryMatches(db, "tracks", query, artist)) return;
+      }
+    } catch {
+      // YouTube Music unavailable; leave the query unmatched.
+    }
   }
 }
 

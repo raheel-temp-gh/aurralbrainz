@@ -29,7 +29,20 @@ syncs stay aligned.
 New stdlib-only module `aurral_data/supplementary.py` enriches the catalogue from the keyless
 [public Deezer API](https://developers.deezer.com/api) and the
 [iTunes Search API](https://performance-partners.apple.com/search-api), using MusicBrainz WS/2
-as the authority when the recording exists there.
+as the authority when the recording exists there. The hybrid origin also has a fourth keyless
+query-time source, YouTube Music, described below.
+
+The module includes a `cleanup` subcommand for removing wrong or junk catalogue entries safely:
+it snapshots the database to `<db>.pre-cleanup.bak` by default (or `--backup-path`, which must not
+already exist), deletes in one `BEGIN IMMEDIATE` transaction, and reports the removed counts as
+JSON. Selectors are repeatable `--artist-id`, `--album-id`, `--track-id`, `--artist-name`,
+`--album-title`, and `--cache-key` (exact `enrichment_cache` keys); `--dry-run` prints the targets
+without writing or creating a backup. For example:
+
+```sh
+python3 aurral_data/supplementary.py --db /srv/aurralbrainz/supplementary.sqlite \
+  cleanup --album-id bbbbbbbb-bbbb-bbbb-bbbb-bbb000000001 --backup-path supplement.pre-cleanup.bak
+```
 
 - **Album-level tracklists**: enriching a track fetches its parent album's complete tracklist
   (`/album/{id}` + paginated `/album/{id}/tracks` on Deezer, or `/lookup?id=<collectionId>&entity=song`
@@ -41,8 +54,8 @@ as the authority when the recording exists there.
   iTunes `/search?entity=album` followed by `lookup?entity=song` when Deezer has no match. A
   stored album row and its full document are surfaced by `/v1/search/album` and `/v1/search`.
 - **Pre-seeded / batch path** (`supplementary.py enrich`, `seed`, `apply`, `enrich-album`,
-  `search-album`, `backfill`, `list-albums`): resolves tracks/albums against Deezer (primary),
-  iTunes (cross-check and fallback), and MusicBrainz WS/2 recording/artist search. It writes a
+  `search-album`, `backfill`, `cleanup`, `list-albums`): resolves tracks/albums against Deezer
+  (primary), iTunes (cross-check and fallback), and MusicBrainz WS/2 recording/artist search. It writes a
   small `supplementary.sqlite` whose `tracks`, `albums`, and `artists` tables mirror
   `search_index.py`, plus synthetic `album_docs` / `artist_docs`, `album_sources` (completeness
   state) and `/v1/ids` keys. `backfill` re-enriches albums already stored by older single-track
@@ -58,11 +71,24 @@ as the authority when the recording exists there.
   is the deployment for hosts that cannot run the MusicBrainz mirror + DuckDB build.
   - `FALLBACK_ENABLED=1` (default) runs `origin/fallback.ts` when a track, album, or unified
     search has no local supplementary match: it queries Deezer, then iTunes, then MusicBrainz
-    WS/2, stores any matcher into `supplementary.sqlite`, and repeats the search. Positive and
-    negative results are cached in `enrichment_cache` (24 h / 6 h) so repeat searches do not hit
-    the network. Artist-search misses (`/v1/search/artist`) and labels never trigger inline
-    enrichment. Set `FALLBACK_ENABLED=0` to disable query-time enrichment entirely as an instant
-    rollback to a strictly pre-seeded catalogue.
+    WS/2, then **YouTube Music** (InnerTube anonymous `WEB_REMIX` search, no key or account),
+    stores any matcher into `supplementary.sqlite`, and repeats the search. YouTube Music is last
+    so Deezer/iTunes/MusicBrainz metadata and MBIDs win when present; it fills track/unified
+    misses (title, artist, album, duration, thumbnail, `music.youtube.com/watch?v=<videoId>`
+    link) for songs that only YouTube Music lists, and does not replace the Deezer/iTunes
+    album-tracklist search path. YouTube Music search uses the `songs` filter and requires every
+    query token to appear in the candidate title/artist so wrong songs are not stored. Set
+    `YTMUSIC_FALLBACK_ENABLED=0` to disable just the YouTube Music source, or
+    `YTMUSIC_CLIENT_VERSION`/`YTMUSIC_LANG`/`YTMUSIC_REGION` to override the anonymous WEB_REMIX
+    client context. Positive and negative results are cached in `enrichment_cache` (24 h / 6 h)
+    so repeat searches do not hit the network. Artist-search misses (`/v1/search/artist`) and
+    labels never trigger inline enrichment. Set `FALLBACK_ENABLED=0` to disable query-time
+    enrichment entirely as an instant rollback to a strictly pre-seeded catalogue.
+    Anonymous InnerTube endpoints are unofficial and can throttle or change shape; failures are
+    swallowed so the upstream search path is unaffected, and the source is last in the chain.
+  - Empty fallback responses that timed out at `FALLBACK_SYNC_WAIT_MS` are sent with
+    `Cache-Control: no-store` so clients do not pin a 12–24 h empty search result while the
+    background enrichment is still landing.
   - Synchronous fallback is capped by `FALLBACK_SYNC_WAIT_MS` (default 2500 ms): fast matches
     merge into the response; slower enrichment keeps running in the background and lands in
     `supplementary.sqlite` for subsequent requests, keeping responses under Aurral's 8 s metadata
@@ -89,6 +115,9 @@ Deezer-derived convention (`eeeeeeee-eeee-eeee-eeee-ee2469941485` for recording/
 | iTunes recording | `ffffffff-ffff-ffff-ffff-ff` + 10-digit iTunes track ID | `ffffffff-ffff-ffff-ffff-ff1547367045` |
 | iTunes collection / album | `fbfbfbfb-fbfb-fbfb-fbfb-fb` + 10-digit iTunes collection ID | `fbfbfbfb-fbfb-fbfb-fbfb-fb1547367042` |
 | iTunes artist | `fafafafa-fafa-fafa-fafa-fa` + 10-digit iTunes artist ID | `fafafafa-fafa-fafa-fafa-fa0000000042` |
+| YouTube Music recording | `99999999-9999-` + zero-padded 17-hex (of the 11-char videoId's 66-bit base64url value) split 4-4-12 | `99999999-9999-0000-ab95-fa16650e0fd4` (`KuV_hZlDg-U`) |
+| YouTube Music album (single entry) | same encoding with `99999999-9998-` prefix | `99999999-9998-0000-ab95-fa16650e0fd4` |
+| YouTube Music artist (synthetic) | same encoding with `99999999-9997-` prefix | `99999999-9997-0000-ab95-fa16650e0fd4` |
 
 Rules:
 
@@ -107,7 +136,13 @@ Rules:
   `isrc:<code>` → recording/album/artist mapping in `/v1/ids` when Deezer supplies it.
 - Synthetic albums have a matching `/v1/album/<id>` document with release status `Official`,
   the full tracklist, label/covers from the source, and links back to the source.
-- `/v1/ids` maps `isrc:<code>`, `deezer-album:<id>`, and `deezer-artist:<id>` to these IDs.
+- `/v1/ids` maps `isrc:<code>`, `deezer-album:<id>`, `deezer-artist:<id>`, and
+  `ytmusic-video:<videoId>` to these IDs.
+- YouTube Music uses valid hex prefixes (`9999`/`9998`/`9997` as the second UUID group) so the
+  synthetic IDs still match the origin's lowercase-hex UUID validation; the 11-character
+  base64url video ID is encoded as a 66-bit integer into 17 lowercase hex digits, padded to the
+  20 trailing hex positions across UUID groups 3–5. The deterministic ID is the video lookup
+  identity; `/v1/ids` also carries `ytmusic-video:<videoId>` for direct lookups.
 
 ## Deployment (hybrid origin on a small host)
 

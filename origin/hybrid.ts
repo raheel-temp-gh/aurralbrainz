@@ -23,7 +23,7 @@ const UPSTREAM_TIMEOUT_MS = Number.parseInt(process.env.UPSTREAM_TIMEOUT_MS || "
 const DEFAULT_UPSTREAM_UA = process.env.UPSTREAM_USER_AGENT || "Aurral/3.4.0";
 const ENV_FALLBACK_SYNC_WAIT_MS = Number.parseInt(process.env.FALLBACK_SYNC_WAIT_MS || "2500", 10);
 const DEFAULT_FALLBACK_SYNC_WAIT_MS = Number.isFinite(ENV_FALLBACK_SYNC_WAIT_MS) && ENV_FALLBACK_SYNC_WAIT_MS >= 0 ? ENV_FALLBACK_SYNC_WAIT_MS : 2500;
-const ID_KEY = /^(?:isrc:[A-Z0-9]{12}|deezer-(?:album|artist):\d{1,20})$/;
+const ID_KEY = /^(?:isrc:[A-Z0-9]{12}|deezer-(?:album|artist):\d{1,20}|ytmusic-video:[A-Za-z0-9_-]{11})$/;
 
 export type HybridOptions = {
   upstreamBaseUrl: string;
@@ -204,6 +204,7 @@ export function createHybridHandler(options: HybridOptions) {
     });
 
     let local = localMatches();
+    let fallbackTimedOut = false;
     const fallbackKind = kind === "tracks" || kind === "albums" || kind === "unified";
     if (fallbackEnabled && fallbackKind && local.artists.length + local.albums.length + local.tracks.length === 0) {
       const enrichment = (async () => {
@@ -218,9 +219,13 @@ export function createHybridHandler(options: HybridOptions) {
       })().catch(() => {
         // A fallback failure must never fail the upstream search path.
       });
-      await Promise.race([enrichment, delay(fallbackSyncWaitMs)]);
+      fallbackTimedOut = await Promise.race([enrichment.then(() => false), delay(fallbackSyncWaitMs).then(() => true)]);
       local = localMatches();
     }
+    const searchCacheControl =
+      fallbackTimedOut && local.artists.length + local.albums.length + local.tracks.length === 0
+        ? "no-store"
+        : SEARCH_CACHE_CONTROL;
 
     let upstream: UpstreamResponse;
     try {
@@ -233,12 +238,12 @@ export function createHybridHandler(options: HybridOptions) {
             res,
             200,
             { artists: local.artists, albums: local.albums, tracks: local.tracks, labels: [] },
-            SEARCH_CACHE_CONTROL,
+            searchCacheControl,
           );
         }
-        if (kind === "artists") return sendJson(req, res, 200, { artists: local.artists }, SEARCH_CACHE_CONTROL);
-        if (kind === "albums") return sendJson(req, res, 200, { albums: local.albums }, SEARCH_CACHE_CONTROL);
-        return sendJson(req, res, 200, { tracks: local.tracks }, SEARCH_CACHE_CONTROL);
+        if (kind === "artists") return sendJson(req, res, 200, { artists: local.artists }, searchCacheControl);
+        if (kind === "albums") return sendJson(req, res, 200, { albums: local.albums }, searchCacheControl);
+        return sendJson(req, res, 200, { tracks: local.tracks }, searchCacheControl);
       }
       return sendJson(req, res, 503, { error: "Upstream metadata server unavailable" }, "no-store");
     }
@@ -252,12 +257,12 @@ export function createHybridHandler(options: HybridOptions) {
             res,
             200,
             { artists: local.artists, albums: local.albums, tracks: local.tracks, labels: [] },
-            SEARCH_CACHE_CONTROL,
+            searchCacheControl,
           );
         }
-        if (kind === "artists") return sendJson(req, res, 200, { artists: local.artists }, SEARCH_CACHE_CONTROL);
-        if (kind === "albums") return sendJson(req, res, 200, { albums: local.albums }, SEARCH_CACHE_CONTROL);
-        return sendJson(req, res, 200, { tracks: local.tracks }, SEARCH_CACHE_CONTROL);
+        if (kind === "artists") return sendJson(req, res, 200, { artists: local.artists }, searchCacheControl);
+        if (kind === "albums") return sendJson(req, res, 200, { albums: local.albums }, searchCacheControl);
+        return sendJson(req, res, 200, { tracks: local.tracks }, searchCacheControl);
       }
       return sendUpstream(req, res, upstream);
     }
@@ -274,17 +279,17 @@ export function createHybridHandler(options: HybridOptions) {
           tracks: mergeList(local.tracks, body.tracks, "recordingId", limit),
           labels: Array.isArray(body.labels) ? body.labels : [],
         },
-        SEARCH_CACHE_CONTROL,
+        searchCacheControl,
       );
     }
     if (kind === "artists") {
-      return sendJson(req, res, 200, { artists: mergeList(local.artists, body.artists, "id", limit) }, SEARCH_CACHE_CONTROL);
+      return sendJson(req, res, 200, { artists: mergeList(local.artists, body.artists, "id", limit) }, searchCacheControl);
     }
     if (kind === "albums") {
-      return sendJson(req, res, 200, { albums: mergeList(local.albums, body.albums, "id", limit) }, SEARCH_CACHE_CONTROL);
+      return sendJson(req, res, 200, { albums: mergeList(local.albums, body.albums, "id", limit) }, searchCacheControl);
     }
     if (kind === "tracks") {
-      return sendJson(req, res, 200, { tracks: mergeList(local.tracks, body.tracks, "recordingId", limit) }, SEARCH_CACHE_CONTROL);
+      return sendJson(req, res, 200, { tracks: mergeList(local.tracks, body.tracks, "recordingId", limit) }, searchCacheControl);
     }
     return sendUpstream(req, res, upstream);
   }

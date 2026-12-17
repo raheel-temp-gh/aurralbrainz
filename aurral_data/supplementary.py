@@ -457,6 +457,10 @@ def _score_album_match(title: str, artist: str, query: str) -> int:
     score = 0
     if title_n == query_n:
         score += 20
+    elif title_n and query_n.startswith(title_n):
+        score += 12
+    elif title_n and title_n in query_n:
+        score += 10
     elif title_n.startswith(query_n):
         score += 10
     elif query_n and query_n in title_n:
@@ -1661,6 +1665,136 @@ def apply_to_origin_dir(supp_db_path: Path | str, origin_dir: Path | str) -> dic
     return counts
 
 
+def cleanup_entries(
+    db: sqlite3.Connection,
+    *,
+    artist_ids: list[str] | None = None,
+    album_ids: list[str] | None = None,
+    track_ids: list[str] | None = None,
+    artist_names: list[str] | None = None,
+    album_titles: list[str] | None = None,
+    cache_keys: list[str] | None = None,
+    backup_path: Path | str | None = None,
+    dry_run: bool = False,
+) -> dict:
+    explicit_artist_ids = {str(value).strip() for value in (artist_ids or []) if str(value).strip()}
+    explicit_album_ids = {str(value).strip() for value in (album_ids or []) if str(value).strip()}
+    explicit_track_ids = {str(value).strip() for value in (track_ids or []) if str(value).strip()}
+    artist_name_keys = {str(value).strip().lower() for value in (artist_names or []) if str(value).strip()}
+    album_title_keys = {str(value).strip().lower() for value in (album_titles or []) if str(value).strip()}
+    cache_key_set = {str(value).strip() for value in (cache_keys or []) if str(value).strip()}
+    if not (explicit_artist_ids or explicit_album_ids or explicit_track_ids or artist_name_keys or album_title_keys or cache_key_set):
+        raise ValueError("at least one cleanup selector is required")
+    backup_file = Path(backup_path) if backup_path is not None else None
+    if not dry_run and backup_file is not None:
+        if backup_file.exists():
+            raise FileExistsError(f"backup path already exists: {backup_file}")
+        backup_file.parent.mkdir(parents=True, exist_ok=True)
+        backup_db = sqlite3.connect(str(backup_file))
+        try:
+            db.backup(backup_db)
+        finally:
+            backup_db.close()
+
+    def rows(sql: str, params: tuple = ()) -> list[sqlite3.Row]:
+        return db.execute(sql, params).fetchall()
+
+    def delete_ids(table: str, ids: set[str], column: str) -> int:
+        if not ids:
+            return 0
+        deleted = 0
+        ordered = sorted(ids)
+        for start in range(0, len(ordered), 500):
+            chunk = ordered[start:start + 500]
+            placeholders = ", ".join("?" for _ in chunk)
+            cursor = db.execute(f"DELETE FROM {table} WHERE {column} IN ({placeholders})", chunk)
+            deleted += cursor.rowcount or 0
+        return deleted
+
+    db.execute("BEGIN IMMEDIATE")
+    try:
+        target_artists = set(explicit_artist_ids)
+        for row in rows("SELECT id, name FROM artists"):
+            if str(row["name"] or "").strip().lower() in artist_name_keys:
+                target_artists.add(str(row["id"]))
+
+        target_albums = set(explicit_album_ids)
+        for row in rows("SELECT id, title, artist_id, artist_name FROM albums"):
+            if (
+                str(row["id"]) in explicit_album_ids
+                or str(row["artist_id"] or "") in target_artists
+                or str(row["artist_name"] or "").strip().lower() in artist_name_keys
+                or str(row["title"] or "").strip().lower() in album_title_keys
+            ):
+                target_albums.add(str(row["id"]))
+
+        target_tracks = set(explicit_track_ids)
+        for row in rows("SELECT id, album_id, artist_id, artist_name FROM tracks"):
+            if (
+                str(row["id"]) in explicit_track_ids
+                or str(row["album_id"] or "") in target_albums
+                or str(row["artist_id"] or "") in target_artists
+                or str(row["artist_name"] or "").strip().lower() in artist_name_keys
+            ):
+                target_tracks.add(str(row["id"]))
+
+        summary = {
+            "dry_run": dry_run,
+            "backup": str(backup_file) if backup_file is not None and not dry_run else None,
+            "targets": {
+                "artists": sorted(target_artists),
+                "albums": sorted(target_albums),
+                "tracks": sorted(target_tracks),
+            },
+            "deleted": {},
+        }
+        if dry_run:
+            summary["deleted"] = {
+                "track_sources": len(target_tracks),
+                "tracks": len(target_tracks),
+                "album_docs": len(target_albums),
+                "album_sources": len(target_albums),
+                "albums": len(target_albums),
+                "artist_docs": len(target_artists),
+                "artists": len(target_artists),
+                "ids": 0,
+                "enrichment_cache": len(cache_key_set),
+            }
+            db.execute("ROLLBACK")
+            return summary
+
+        deleted: dict[str, int] = {}
+        deleted["track_sources"] = delete_ids("track_sources", target_tracks, "recording_id")
+        deleted["tracks"] = delete_ids("tracks", target_tracks, "id")
+        deleted["album_docs"] = delete_ids("album_docs", target_albums, "id")
+        deleted["album_sources"] = delete_ids("album_sources", target_albums, "album_id")
+        deleted["albums"] = delete_ids("albums", target_albums, "id")
+        deleted["artist_docs"] = delete_ids("artist_docs", target_artists, "id")
+        deleted["artists"] = delete_ids("artists", target_artists, "id")
+        track_blobs = {_uuid_blob(value) for value in target_tracks}
+        album_blobs = {_uuid_blob(value) for value in target_albums}
+        artist_blobs = {_uuid_blob(value) for value in target_artists}
+        stale_keys = []
+        for row in rows("SELECT key, recording, album, artist FROM ids"):
+            if any(
+                blob is not None and blob in blob_set
+                for blob, blob_set in (
+                    (row["recording"], track_blobs),
+                    (row["album"], album_blobs),
+                    (row["artist"], artist_blobs),
+                )
+            ):
+                stale_keys.append(row["key"])
+        deleted["ids"] = delete_ids("ids", set(stale_keys), "key")
+        deleted["enrichment_cache"] = delete_ids("enrichment_cache", cache_key_set, "query_key")
+        db.commit()
+        summary["deleted"] = deleted
+        return summary
+    except Exception:
+        db.execute("ROLLBACK")
+        raise
+
+
 def _default_db() -> Path:
     env = os.environ.get("SUPPLEMENTARY_DB")
     if env:
@@ -1700,6 +1834,16 @@ def main() -> None:
     backfill_cmd.add_argument("--delay", type=float, default=float(os.environ.get("BACKFILL_DELAY", "0.5")))
     backfill_cmd.add_argument("--only", help="comma-separated supplementary album IDs")
     backfill_cmd.add_argument("--force", action="store_true")
+
+    cleanup_cmd = sub.add_parser("cleanup", help="backup and transactionally remove supplementary artists, albums, or tracks")
+    cleanup_cmd.add_argument("--artist-id", action="append", default=[])
+    cleanup_cmd.add_argument("--album-id", action="append", default=[])
+    cleanup_cmd.add_argument("--track-id", action="append", default=[])
+    cleanup_cmd.add_argument("--artist-name", action="append", default=[])
+    cleanup_cmd.add_argument("--album-title", action="append", default=[])
+    cleanup_cmd.add_argument("--cache-key", action="append", default=[], help="exact enrichment_cache query_key to remove")
+    cleanup_cmd.add_argument("--backup-path", help="snapshot path (default: <db>.pre-cleanup.bak; must not exist)")
+    cleanup_cmd.add_argument("--dry-run", action="store_true")
 
     sub.add_parser("list", help="list supplementary track sources")
     sub.add_parser("list-albums", help="list supplementary albums and track counts")
@@ -1761,6 +1905,22 @@ def main() -> None:
             only = {item.strip() for item in args.only.split(",")} if args.only else None
             results = backfill_albums(db, delay=args.delay, only=only, force=args.force)
             print(json.dumps(results, indent=2))
+        elif args.command == "cleanup":
+            backup_path = args.backup_path
+            if not args.dry_run and not backup_path:
+                backup_path = f"{db_path}.pre-cleanup.bak"
+            summary = cleanup_entries(
+                db,
+                artist_ids=args.artist_id,
+                album_ids=args.album_id,
+                track_ids=args.track_id,
+                artist_names=args.artist_name,
+                album_titles=args.album_title,
+                cache_keys=args.cache_key,
+                backup_path=backup_path,
+                dry_run=args.dry_run,
+            )
+            print(json.dumps(summary, indent=2))
         elif args.command == "list":
             for row in db.execute("SELECT recording_id, artist, title, album, sources FROM track_sources ORDER BY artist, title"):
                 print("\t".join(row))
