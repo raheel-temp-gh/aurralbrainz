@@ -15,7 +15,14 @@ from urllib.parse import quote, unquote
 
 import duckdb
 
-from genres import export as export_genres, genre_artists, genre_key
+from genres import (
+    export as export_genres,
+    export_release_group_genres,
+    format_genres,
+    genre_artists,
+    genre_key,
+    sync_entity_genres,
+)
 from origin_sync import (
     CODEC_PLAIN,
     compress_doc,
@@ -25,9 +32,12 @@ from origin_sync import (
     push_delta,
     write_docs_delta,
 )
+from canonical import ensure_canonical_tables
 from songs import songs
 from playlist_pools import genre_pools
 from editorial import Catalog, genre_editions
+from editorial_meta import EditorialMetaPaths, export_editorial_meta
+from editorial_v2 import EditorialCatalog, build_and_publish_editorial_v2
 from themes import calendar_editions, crossovers, holiday_songs
 from timely import timely_editions
 
@@ -343,6 +353,149 @@ def canonical_release(releases: list[dict]) -> dict:
         release_date(release.get("releasedate")) or "9999", release.get("id") or ""))
 
 
+ARTIST_RELATIONS_LIMIT = 40
+RECORDING_CREDITS_LIMIT = 20
+RECORDING_RELATIONS_LIMIT = 10
+ARTIST_RELATION_ORDER = {"member": 0, "memberOf": 1, "subgroup": 2, "parentGroup": 3, "collaboration": 4}
+CREDIT_ROLE_ORDER = {
+    "producer": 0,
+    "co-producer": 1,
+    "executive producer": 2,
+    "writer": 3,
+    "composer": 4,
+    "lyricist": 5,
+    "arranger": 6,
+    "mix": 7,
+    "mastering": 8,
+    "recording": 9,
+    "engineer": 10,
+    "vocal": 11,
+    "instrument": 12,
+}
+
+
+def normalize_artist_relations(raw) -> list[dict]:
+    merged: dict[tuple[str, str], dict] = {}
+    for item in raw or ():
+        if not isinstance(item, dict):
+            continue
+        rid = clean(item.get("id"))
+        name = clean(item.get("name"))
+        rel = clean(item.get("relation"))
+        if not rid or not name or rel not in ARTIST_RELATION_ORDER:
+            continue
+        key = (rel, rid)
+        attrs = clean_list(item.get("attributes"))
+        begin_year = item.get("beginYear")
+        end_year = item.get("endYear")
+        ended = bool(item.get("ended"))
+        existing = merged.get(key)
+        if existing is None:
+            entry: dict = {"id": rid, "name": name, "relation": rel}
+            if attrs:
+                entry["attributes"] = attrs
+            if isinstance(begin_year, int):
+                entry["beginYear"] = begin_year
+            if isinstance(end_year, int):
+                entry["endYear"] = end_year
+            if ended:
+                entry["ended"] = True
+            merged[key] = entry
+        else:
+            if attrs:
+                existing["attributes"] = sorted(set(existing.get("attributes", ())) | set(attrs))
+            if not ended and existing.get("ended"):
+                existing.pop("ended", None)
+    ordered = sorted(
+        merged.values(),
+        key=lambda e: (
+            ARTIST_RELATION_ORDER[e["relation"]],
+            1 if e.get("ended") else 0,
+            e["name"].lower(),
+            e["id"],
+        ),
+    )
+    return ordered[:ARTIST_RELATIONS_LIMIT]
+
+
+def normalize_recording_credits(raw, names: dict[str, str], local: dict[str, str]) -> dict[str, list[dict]]:
+    if not isinstance(raw, dict):
+        return {}
+    result: dict[str, list[dict]] = {}
+    for rec_id, entries in sorted(raw.items()):
+        rid = clean(rec_id)
+        if not rid or not isinstance(entries, list):
+            continue
+        merged: dict[tuple[str, str], dict] = {}
+        for item in entries:
+            if not isinstance(item, dict):
+                continue
+            role = clean(item.get("role"))
+            aid = clean(item.get("artistId"))
+            aname = clean(item.get("artistName"))
+            if not aid or not aname or role not in CREDIT_ROLE_ORDER:
+                continue
+            resolved_name, _ = preferred_name(aname, names.get(aid), local.get(aid))
+            attrs = clean_list(item.get("attributes"))
+            key = (role, aid)
+            existing = merged.get(key)
+            if existing is None:
+                credit: dict = {"role": role, "artistId": aid, "artistName": resolved_name or aname}
+                if attrs:
+                    credit["attributes"] = attrs
+                merged[key] = credit
+            elif attrs:
+                existing["attributes"] = sorted(set(existing.get("attributes", ())) | set(attrs))
+        ordered = sorted(
+            merged.values(),
+            key=lambda c: (CREDIT_ROLE_ORDER[c["role"]], c["artistName"].lower(), c["artistId"]),
+        )[:RECORDING_CREDITS_LIMIT]
+        if ordered:
+            result[rid] = ordered
+    return result
+
+
+def normalize_recording_relations(raw, names: dict[str, str], local: dict[str, str]) -> dict[str, dict]:
+    if not isinstance(raw, dict):
+        return {}
+    result: dict[str, dict] = {}
+    for rec_id, entry in sorted(raw.items()):
+        rid = clean(rec_id)
+        if not rid or not isinstance(entry, dict):
+            continue
+        normalized: dict = {}
+        for kind in ("samples", "sampledBy", "remixOf"):
+            seen: dict[str, dict] = {}
+            for item in entry.get(kind) or ():
+                if not isinstance(item, dict):
+                    continue
+                target_id = clean(item.get("recordingId"))
+                title = clean(item.get("title"))
+                if not target_id or not title or target_id in seen:
+                    continue
+                aid = clean(item.get("artistId")) or None
+                aname = clean(item.get("artistName"))
+                if aid and aname:
+                    resolved, _ = preferred_name(aname, names.get(aid), local.get(aid))
+                    aname = resolved or aname
+                seen[target_id] = {
+                    "recordingId": target_id,
+                    "title": title,
+                    "artistId": aid,
+                    "artistName": aname,
+                }
+            if seen:
+                normalized[kind] = sorted(
+                    seen.values(),
+                    key=lambda x: (x["title"].lower(), x["recordingId"]),
+                )[:RECORDING_RELATIONS_LIMIT]
+        if entry.get("isCover"):
+            normalized["isCover"] = True
+        if normalized:
+            result[rid] = normalized
+    return result
+
+
 def stage_artists(artists_file: Path, out: dict[str, Writer]) -> list[str]:
     merged: list[str] = []
     count = 0
@@ -350,15 +503,18 @@ def stage_artists(artists_file: Path, out: dict[str, Writer]) -> list[str]:
         artist_image = best_artist_image(images(artist.get("images")))
         resolved_name, extra_aliases = preferred_name(artist.get("artistname"), artist.get("englishname"))
         aliases = clean_list([*(artist.get("artistaliases") or []), *extra_aliases])
+        relations = normalize_artist_relations(artist.get("Relations") or artist.get("relations"))
         core = {
             "id": artist["id"], "name": resolved_name,
             "sortName": clean(artist.get("sortname") or resolved_name),
             "type": clean(artist.get("type")) or None, "status": clean(artist.get("status")) or None,
             "disambiguation": clean(artist.get("disambiguation")), "overview": clean(artist.get("overview")),
-            "genres": clean_list(artist.get("genres")), "aliases": aliases,
+            "genres": format_genres(artist.get("genres")), "aliases": aliases,
             "images": single_artist_images(artist_image), "links": links(artist.get("links")), "rating": rating(artist.get("rating")),
             "oldIds": clean_list(artist.get("oldids")),
         }
+        if relations:
+            core["relations"] = relations
         merged.extend(core["oldIds"])
         out["core"].write({"id": artist["id"], "name": core["name"], "image": artist_image,
                            "genres": core["genres"], "doc": json.dumps(core, ensure_ascii=False)})
@@ -369,6 +525,23 @@ def stage_artists(artists_file: Path, out: dict[str, Writer]) -> list[str]:
             log(f"ingest: {count} artists")
     log(f"ingest: {count} artists")
     return merged
+
+
+RECORDING_FORMAT_RANK = {"Digital Media": 0, "CD": 1}
+
+
+def recording_durations(releases: list[dict]) -> dict[str, int]:
+    best: dict[str, tuple[tuple[bool, int], int]] = {}
+    for release in releases:
+        ranks = {m["position"]: RECORDING_FORMAT_RANK.get(m["format"], 2) for m in release["media"]}
+        for track in release["tracks"]:
+            recording, duration = track["recordingId"], track["durationMs"]
+            if not recording or not duration or duration <= 0:
+                continue
+            rank = (release["status"] != "Official", ranks.get(track["mediumNumber"] or 1, 2))
+            if recording not in best or rank < best[recording][0]:
+                best[recording] = rank, duration
+    return {recording: duration for recording, (_, duration) in best.items()}
 
 
 def stage_albums(albums_file: Path, out: dict[str, Writer], names: dict[str, str]) -> list[str]:
@@ -391,6 +564,8 @@ def stage_albums(albums_file: Path, out: dict[str, Writer], names: dict[str, str
             "artistId": clean(album.get("artistid")) or (artist_ids[0] if artist_ids else None),
             "artistIds": artist_ids, "bootlegOnly": bootleg_only(statuses),
         })
+        doc = album_document(album, names)
+        durations = recording_durations(doc["releases"])
         credited: set[str] = set()
         seen_recordings: set[str] = set()
         canonical_first = sorted(album.get("releases") or [], key=lambda r: (
@@ -417,14 +592,14 @@ def stage_albums(albums_file: Path, out: dict[str, Writer], names: dict[str, str
                     seen_recordings.add(recording)
                     out["recordings"].write({
                         "recording": recording, "title": resolved_track, "rg": album["id"],
-                        "durationMs": track.get("durationms"), "artist": clean(track.get("artistid")) or None,
+                        "durationMs": durations.get(recording), "artist": clean(track.get("artistid")) or None,
                         "official": clean(release.get("status")) == "Official",
                     })
         for artist in sorted(credited):
             out["credits"].write({"artist": artist, "rg": album["id"]})
         aliases = clean_list(album.get("oldids"))
         merged.extend(aliases)
-        out["album_docs"].write({"rg": album["id"], "doc": json.dumps(album_document(album, names), ensure_ascii=False),
+        out["album_docs"].write({"rg": album["id"], "doc": json.dumps(doc, ensure_ascii=False),
                                  "aliases": aliases})
         count += 1
         if count % 500_000 == 0:
@@ -567,12 +742,18 @@ def counted(con: duckdb.DuckDBPyConnection, table: str, key: str, source: str) -
 
 def stats(lab: Path) -> None:
     con = connect()
+    ensure_canonical_tables(con)
     counted(con, "recording_stats", "recording",
-            f"SELECT mbid AS key, user_id FROM read_parquet('{root / 'lb' / 'recording'}/*.parquet')")
+            f"SELECT coalesce(cr.canonical_recording, TRY_CAST(l.mbid AS UUID)) AS key, l.user_id "
+            f"FROM read_parquet('{root / 'lb' / 'recording'}/*.parquet') l "
+            "LEFT JOIN canonical_recording_redirects cr ON cr.recording = TRY_CAST(l.mbid AS UUID)")
     con.execute("SET disabled_optimizers='build_side_probe_side'")
     counted(con, "album_stats", "rg",
-            f"SELECT r.rg AS key, l.user_id FROM read_parquet('{root / 'lb' / 'release'}/*.parquet') l "
-            "JOIN releases r ON r.release = TRY_CAST(l.mbid AS UUID)")
+            f"SELECT coalesce(rr.release_group, r.rg) AS key, l.user_id "
+            f"FROM read_parquet('{root / 'lb' / 'release'}/*.parquet') l "
+            "LEFT JOIN canonical_release_redirects rr ON rr.release = TRY_CAST(l.mbid AS UUID) "
+            "LEFT JOIN releases r ON r.release = coalesce(rr.canonical_release, TRY_CAST(l.mbid AS UUID)) "
+            "WHERE coalesce(rr.release_group, r.rg) IS NOT NULL")
     con.execute("RESET disabled_optimizers")
     counted(con, "artist_stats", "artist",
             f"SELECT mbid AS key, user_id FROM read_parquet('{lab / 'reduced' / 'user_artist'}/*.parquet')")
@@ -590,13 +771,14 @@ ALBUM_FIELDS = """struct_pack(id := s.rg, title := s.title, type := s.type, seco
 
 
 def track_pieces(con: duckdb.DuckDBPyConnection) -> None:
+    ensure_canonical_tables(con)
     con.execute(f"""
         CREATE OR REPLACE TABLE piece_tracks AS
         SELECT artist, to_json(list(track ORDER BY rank)) AS tracks FROM (
             SELECT artist, struct_pack(recordingId := recording, title := title, albumId := rg,
                        durationMs := durationMs, listeners := shown(listeners)) AS track,
                    row_number() OVER (PARTITION BY artist ORDER BY listeners DESC, recording) AS rank
-            FROM ({songs()})
+            FROM ({songs(use_canonical=True)})
         ) WHERE rank <= {TOP_TRACKS_LIMIT} GROUP BY artist
     """)
 
@@ -658,6 +840,7 @@ class Publisher:
         self.sample = Writer(work / "sample.jsonl") if dry_run else None
         self.docs: list[tuple[str, bytes, int, str]] = []
         self.aliases: list[tuple[str, str]] = []
+        self.genres: list[tuple[str, str]] = []
         self.hashes: list[tuple[str, str]] = []
         self.changed = 0
         self.uploaded = 0
@@ -685,6 +868,10 @@ class Publisher:
             if key == canonical:
                 body, codec = compress_doc(raw, self.zdict)
                 self.docs.append((key, body, codec, digest))
+                if path.startswith(("artist/", "album/")):
+                    self.genres.append(
+                        (key, json.dumps(document.get("genres") or [], separators=(",", ":"), ensure_ascii=False))
+                    )
             else:
                 self.aliases.append((key, canonical))
             self.hashes.append((key, digest))
@@ -697,17 +884,20 @@ class Publisher:
         if self.seed_db is not None:
             self.seed_db.executemany("INSERT OR REPLACE INTO docs VALUES (?, ?, ?, ?)", self.docs)
             self.seed_db.executemany("INSERT OR REPLACE INTO aliases VALUES (?, ?)", self.aliases)
+            if self.genres:
+                self.seed_db.executemany("INSERT OR REPLACE INTO genres VALUES (?, ?)", self.genres)
             self.seed_db.commit()
             self.record(self.hashes)
         else:
             path = Path(self.staging.name) / f"{len(self.deltas)}.sqlite"
-            write_docs_delta(path, self.docs, self.aliases)
+            write_docs_delta(path, self.docs, self.aliases, genres=self.genres)
             if self.bulk:
                 self.push(path, self.hashes)
             else:
                 self.deltas.append((path, self.hashes))
         self.docs.clear()
         self.aliases.clear()
+        self.genres.clear()
         self.hashes = []
 
     def record(self, hashes: list[tuple[str, str]]) -> None:
@@ -862,28 +1052,38 @@ def album_document(album: dict, names: dict[str, str]) -> dict:
         if release_labels:
             release_doc["labels"] = release_labels
         releases.append(release_doc)
-    return {
+    doc = {
         "id": album["id"], "title": resolved_title,
         "artistId": clean(album.get("artistid")) or (artists[0]["id"] if artists else None), "artists": artists,
         "type": clean(album.get("type")) or "Album", "secondaryTypes": clean_list(album.get("secondarytypes")),
-        "releaseDate": release_date(album.get("releasedate")), "genres": clean_list(album.get("genres")),
+        "releaseDate": release_date(album.get("releasedate")), "genres": format_genres(album.get("genres")),
         "aliases": album_aliases, "overview": clean(album.get("overview")),
         "images": album_images, "cover": album_cover(album_images), "links": links(album.get("links")),
         "artworkLinks": clean_list(canonical_release(album.get("releases") or []).get("artworklinks")),
         "releases": releases, "rating": rating(album.get("rating")),
     }
+    rec_credits = normalize_recording_credits(album.get("recordingCredits"), names, local)
+    if rec_credits:
+        doc["recordingCredits"] = rec_credits
+    rec_relations = normalize_recording_relations(album.get("recordingRelations"), names, local)
+    if rec_relations:
+        doc["recordingRelations"] = rec_relations
+    return doc
 
 
 def publish_albums(publisher: Publisher, only: set[str] | None) -> None:
     con = connect()
     if publisher.dry_run:
         con.begin()
+    ensure_canonical_tables(con)
     con.execute('ALTER TABLE album_docs ADD COLUMN IF NOT EXISTS "tracks_digest" VARCHAR')
     con.execute(f"""
         CREATE OR REPLACE TABLE piece_album_tracks AS
         WITH listened AS (
             SELECT r.rg, r.recording, st.listeners, max(st.listeners) OVER (PARTITION BY r.rg) AS top
-            FROM recordings r JOIN recording_stats st ON st.recording = r.recording
+            FROM recordings r
+            LEFT JOIN canonical_recording_redirects cr ON cr.recording = r.recording
+            JOIN recording_stats st ON st.recording = coalesce(cr.canonical_recording, r.recording)
             WHERE st.listeners * 2 >= {POPULAR_TRACKS_FLOOR}
         ), candidates AS (
             SELECT rg, recording, count(*) OVER (PARTITION BY rg ORDER BY listeners DESC) AS reach
@@ -932,8 +1132,97 @@ def publish_albums(publisher: Publisher, only: set[str] | None) -> None:
     con.close()
 
 
-def publish_genres(publisher: Publisher) -> None:
-    counts_path, subgenres_path = asyncio.run(export_genres(work / "genres"))
+def sync_genres(dry_run: bool = False) -> dict[str, int]:
+    counts_path, _ = asyncio.run(export_genres(work / "genres"))
+    rg_counts_path = asyncio.run(export_release_group_genres(work / "genres"))
+    con = connect()
+    try:
+        result = sync_entity_genres(con, counts_path, rg_counts_path, dry_run=dry_run)
+        log(f"sync-genres: {result['artists']} artists, {result['albums']} albums changed{' (dry run)' if dry_run else ''}")
+        return result
+    finally:
+        con.close()
+
+
+def backfill_genre_lookup(dry_run: bool = False) -> int:
+    seed = os.environ.get("ORIGIN_SEED_DB")
+    if not dry_run and not seed and not origin_enabled():
+        raise RuntimeError("Configure ORIGIN_SSH or ORIGIN_LOCAL_DIR before publishing")
+    con = connect()
+    seed_db = open_seed_docs_db(Path(seed), load_zdict(work, work / "build.duckdb")) if seed and not dry_run else None
+    if not dry_run and seed_db is None:
+        (work / "tmp").mkdir(parents=True, exist_ok=True)
+    staging = tempfile.TemporaryDirectory(dir=work / "tmp") if not dry_run and seed_db is None else None
+    batch: list[tuple[str, str]] = []
+    total = 0
+    chunk_idx = 0
+
+    def flush_batch() -> None:
+        nonlocal chunk_idx
+        if not batch or dry_run:
+            batch.clear()
+            return
+        if seed_db is not None:
+            seed_db.executemany("INSERT OR REPLACE INTO genres VALUES (?, ?)", batch)
+            seed_db.commit()
+        else:
+            delta_path = Path(staging.name) / f"genres-{chunk_idx}.sqlite"
+            chunk_idx += 1
+            write_docs_delta(delta_path, [], [], genres=batch)
+            push_delta("docs", delta_path)
+            delta_path.unlink()
+            if chunk_idx % 10 == 0:
+                log(f"backfill-genre-lookup: {total} entries pushed")
+        batch.clear()
+
+    try:
+        artist_cursor = con.execute("SELECT DISTINCT ON (id) id::VARCHAR, genres FROM core")
+        while rows := artist_cursor.fetchmany(25_000):
+            for mbid, genres_val in rows:
+                encoded = json.dumps(format_genres(genres_val), separators=(",", ":"), ensure_ascii=False)
+                batch.append((f"{VERSION}/artist/{mbid}", encoded))
+                total += 1
+                if len(batch) >= 50_000:
+                    flush_batch()
+        for bucket in "0123456789abcdef":
+            album_cursor = con.execute(
+                """
+                SELECT
+                    rg::VARCHAR,
+                    CASE
+                        WHEN json_type(json_extract(doc, '$.genres')) = 'ARRAY'
+                        THEN json_extract(doc, '$.genres')::VARCHAR[]
+                        ELSE []::VARCHAR[]
+                    END
+                FROM album_docs
+                WHERE left(rg::VARCHAR, 1) = ?
+                """,
+                [bucket],
+            )
+            while rows := album_cursor.fetchmany(25_000):
+                for rg, genres_val in rows:
+                    encoded = json.dumps(format_genres(genres_val), separators=(",", ":"), ensure_ascii=False)
+                    batch.append((f"{VERSION}/album/{rg}", encoded))
+                    total += 1
+                    if len(batch) >= 50_000:
+                        flush_batch()
+        flush_batch()
+        log(f"backfill-genre-lookup: {total} entries{' (dry run)' if dry_run else ''}")
+        return total
+    finally:
+        con.close()
+        if seed_db is not None:
+            seed_db.close()
+        if staging is not None:
+            staging.cleanup()
+
+
+def publish_genres(publisher: Publisher, reuse_exports: bool = False) -> None:
+    genres_dir = work / "genres"
+    counts_path = genres_dir / "artist_genre_counts.csv"
+    subgenres_path = genres_dir / "genre_subgenres.csv"
+    if not (reuse_exports and counts_path.exists() and subgenres_path.exists()):
+        counts_path, subgenres_path = asyncio.run(export_genres(genres_dir))
     con = connect()
     rows = genre_artists(con, counts_path, subgenres_path, GENRE_ARTISTS_LIMIT)
     index = []
@@ -969,9 +1258,122 @@ def publish_genres(publisher: Publisher) -> None:
     kinds = Counter(entry["kind"] for entry in catalog.entries.values())
     breakdown = ", ".join(f"{count} {kind}" for kind, count in sorted(kinds.items()))
     log(f"playlists: {len(pools)} genres, {len(catalog.entries)} editions ({breakdown}), {len(catalog.members)} featured artists")
+    if _has_editorial_source(con):
+        exported = asyncio.run(export_editorial_meta(work / "editorial-meta"))
+        meta_paths = EditorialMetaPaths(
+            artist_meta=exported.artist_meta,
+            area_containment=exported.area_containment,
+            entity_tags=exported.entity_tags,
+            credits=exported.credits,
+            recording_links=exported.recording_links,
+            genre_counts=counts_path,
+        )
+        v2_counts = build_and_publish_editorial_v2(
+            con,
+            publisher,
+            today,
+            pools,
+            root / "lb" / "recent",
+            PLACEHOLDER_ARTISTS,
+            meta_paths,
+            work / "related_edges.parquet",
+            work,
+        )
+        if v2_counts:
+            v2_summary = ", ".join(f"{count} {kind}" for kind, count in sorted(v2_counts.items()))
+            log(f"editorial v2: {sum(v2_counts.values())} editions ({v2_summary})")
     con.close()
     publisher.finish("genres")
     log(f"genres: {len(index)} written, {publisher.uploaded} uploads")
+
+
+def _has_editorial_source(con: duckdb.DuckDBPyConnection) -> bool:
+    required = ("core", "recordings", "summaries", "recording_stats", "artist_stats")
+    existing = {row[0] for row in con.execute("SELECT table_name FROM duckdb_tables()").fetchall()}
+    if not all(name in existing for name in required):
+        return False
+    return con.execute("SELECT count(*) FROM recordings").fetchone()[0] > 0
+
+
+def refresh_editorial_durations(con: duckdb.DuckDBPyConnection, publisher: Publisher, ids: list[str]) -> None:
+    catalog = EditorialCatalog(publisher, datetime.now(timezone.utc).date(), {})
+    editions = []
+    albums = set()
+    for key in ids:
+        period, summary, raw = publisher.state.execute(
+            "SELECT period, summary, tracks FROM editorial_v2_editions WHERE id = ?", (key,)
+        ).fetchone()
+        tracks = json.loads(raw)
+        editions.append((period, json.loads(summary), tracks))
+        albums.update(t["albumId"] for t in tracks if t.get("albumId"))
+
+    rows = con.execute("""
+        SELECT rg::VARCHAR, doc FROM album_docs WHERE rg IN (SELECT unnest(?::UUID[]))
+    """, [sorted(albums)])
+    durations = {}
+    while batch := rows.fetchmany(50):
+        for rg, doc in batch:
+            durations[rg] = recording_durations(json.loads(doc)["releases"])
+
+    changes = {}
+    for period, summary, tracks in editions:
+        for track in tracks:
+            rg, rid = track.get("albumId"), track["recordingId"]
+            duration = durations.get(rg, {}).get(rid)
+            if duration and duration != track.get("durationMs"):
+                track["durationMs"] = duration
+                changes[rg, rid] = duration
+        catalog.save(period, summary, tracks, summary["version"])
+    log(f"editorial: refreshing {len(changes)} recording durations across {len(ids)} playlists")
+    if changes and not publisher.dry_run:
+        groups, recordings = zip(*changes)
+        con.execute("""
+            UPDATE recordings r SET durationMs = d.ms
+            FROM (SELECT unnest(?::UUID[]) rg, unnest(?::UUID[]) recording, unnest(?::BIGINT[]) ms) d
+            WHERE r.rg = d.rg AND r.recording = d.recording AND r.durationMs IS DISTINCT FROM d.ms
+        """, [groups, recordings, list(changes.values())])
+    catalog.finish()
+
+
+def publish_editorial(publisher: Publisher) -> None:
+    counts_path, subgenres_path = asyncio.run(export_genres(work / "genres"))
+    exported = asyncio.run(export_editorial_meta(work / "editorial-meta"))
+    con = connect()
+    rows = genre_artists(con, counts_path, subgenres_path, GENRE_ARTISTS_LIMIT)
+    ranked = {}
+    for genre, artists in sorted(rows):
+        key = genre_key(genre)
+        if not key or key in ranked:
+            continue
+        ranked[key] = (genre, json.loads(artists))
+    today = datetime.now(timezone.utc).date()
+    pools = genre_pools(con, {
+        key: (name, [a for a in members if a["id"] not in PLACEHOLDER_ARTISTS])
+        for key, (name, members) in ranked.items()
+    })
+    meta_paths = EditorialMetaPaths(
+        artist_meta=exported.artist_meta,
+        area_containment=exported.area_containment,
+        entity_tags=exported.entity_tags,
+        credits=exported.credits,
+        recording_links=exported.recording_links,
+        genre_counts=counts_path,
+    )
+    v2_counts = build_and_publish_editorial_v2(
+        con,
+        publisher,
+        today,
+        pools,
+        root / "lb" / "recent",
+        PLACEHOLDER_ARTISTS,
+        meta_paths,
+        work / "related_edges.parquet",
+        work,
+    )
+    con.close()
+    publisher.finish("editorial")
+    v2_summary = ", ".join(f"{count} {kind}" for kind, count in sorted(v2_counts.items()))
+    log(f"editorial v2: {sum(v2_counts.values())} editions ({v2_summary}), {publisher.uploaded} uploads")
 
 
 def publish_fresh(publisher: Publisher) -> None:
@@ -1346,7 +1748,22 @@ if __name__ == "__main__":
     elif stage == "albums":
         publish_albums(Publisher(dry_run), only)
     elif stage == "genres":
-        publish_genres(Publisher(dry_run))
+        publish_genres(Publisher(dry_run), reuse_exports="--reuse-exports" in sys.argv[2:])
+    elif stage == "sync-genres":
+        sync_genres(dry_run)
+    elif stage == "backfill-genre-lookup":
+        backfill_genre_lookup(dry_run)
+    elif stage == "editorial":
+        publish_editorial(Publisher(dry_run))
+    elif stage == "refresh-editorial-durations":
+        directory = Path(sys.argv[2]).read_bytes()
+        publisher = Publisher(dry_run)
+        known = publisher.state.execute("SELECT hash FROM files WHERE key = 'v1/editorial'").fetchone()
+        if known != (hashlib.sha1(directory).hexdigest(),):
+            raise SystemExit("Expected the current published v1/editorial index")
+        with connect() as con:
+            refresh_editorial_durations(con, publisher, [p["id"] for p in json.loads(directory)["playlists"]])
+        publisher.finish(stage)
     elif stage == "fresh":
         publish_fresh(Publisher(dry_run))
     elif stage == "pool-stats":

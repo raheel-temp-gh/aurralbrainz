@@ -14,10 +14,10 @@ from playlist_pools import Genre, PLAYLIST_SIZE
 
 CROSSOVERS = {
     ("dream-pop", "shoegaze", "indie-pop"): "In a Haze",
-    ("post-punk", "darkwave", "gothic-rock"): "After Dark",
+    ("post-punk", "dark-wave", "gothic-rock"): "After Dark",
     ("neo-soul", "jazz", "r-b"): "Slow Burn",
-    ("synthpop", "new-wave", "electronic"): "Neon Nights",
-    ("folk", "americana", "alt-country"): "Open Roads",
+    ("synth-pop", "new-wave", "electronic"): "Neon Nights",
+    ("folk", "americana", "alternative-country"): "Open Roads",
     ("pop-punk", "emo", "alternative-rock"): "The Emo Years",
     ("trip-hop", "downtempo", "electronic"): "Midnight Frequencies",
 }
@@ -35,9 +35,7 @@ HOLIDAYS = {
     "christmas": ("Christmas Classics", r"christmas|xmas|santa claus|jingle bells?|jingle bell rock|silent night|"
                   r"mistletoe|deck the halls|yuletide|feliz navidad|winter wonderland|o holy night|let it snow"),
     "new-year": ("New Year's Eve", r"new year(?:'s)?|auld lang syne|countdown to midnight"),
-    "valentines": ("Love Songs", r"valentine|love you|falling in love|in love with|my love|you are the one"),
     "halloween": ("Halloween", r"halloween|trick or treat|monster mash|ghostbusters|werewolf|haunted house|witching hour"),
-    "summer": ("Summer Days", r"summertime|summer|beach party|heat wave|endless sunshine"),
 }
 THEMES = {key: re.compile(rf"\b(?:{pattern})\b", re.I) for key, (_, pattern) in HOLIDAYS.items()}
 BROAD_GENRES = ("pop", "rock", "jazz", "hip-hop", "electronic", "country", "metal", "r-b", "soul", "indie-rock")

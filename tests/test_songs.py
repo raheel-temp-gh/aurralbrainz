@@ -28,7 +28,9 @@ ALBUMS = {
     "mix": ("Album", ["Compilation", "DJ-mix", "Mixtape/Street"]),
     "live": ("Album", ["Live"]),
     "soundtrack": ("Album", ["Soundtrack"]),
+    "va": ("Album", []),
 }
+VARIOUS_ARTISTS = "89ad4ac3-39f7-470e-963a-56509c546377"
 ALBUM_IDS = {name: str(UUID(int=100 + n)) for n, name in enumerate(ALBUMS)}
 ALBUM_NAMES = {value: name for name, value in ALBUM_IDS.items()}
 ABOVE_THE_LAW = [("edit", "Above the Law", 9000, "mix"), ("original", "Above the Law", 800, "ep")]
@@ -70,6 +72,8 @@ CASES = {
         [("a", "Love ❤️", 900, "ep"), ("b", "Love", 800, "single")], [("a", "ep", 900)]),
     "a Japanese DJ-mix edit gives way to the EP version": (
         [("a", "夜に駆ける", 900, "mix"), ("b", "夜に駆ける", 800, "ep")], [("b", "ep", 900)]),
+    "an untagged Various Artists compilation gives way to the studio album": (
+        [("comp", "The Joker", 9000, "va"), ("orig", "The Joker", 800, "album")], [("orig", "album", 9000)]),
 }
 
 DIFFERENT_TITLES = {
@@ -97,8 +101,11 @@ def fill(con: duckdb.DuckDBPyConnection, rows: list[tuple]) -> None:
     con.execute("CREATE OR REPLACE TABLE recording_stats (recording UUID, listeners BIGINT)")
     con.execute("INSERT INTO core (id, name) VALUES (?, 'Bad Meets Evil')", [ARTIST])
     for name, (kind, secondary) in ALBUMS.items():
-        con.execute("INSERT INTO summaries (rg, title, type, secondaryTypes, bootlegOnly) VALUES (?, ?, ?, ?, false)",
-                    [ALBUM_IDS[name], name, kind, secondary])
+        album_artist = VARIOUS_ARTISTS if name == "va" else ARTIST
+        con.execute(
+            "INSERT INTO summaries (rg, title, type, secondaryTypes, bootlegOnly, artistId) VALUES (?, ?, ?, ?, false, ?)",
+            [ALBUM_IDS[name], name, kind, secondary, album_artist],
+        )
     known = recording_ids(rows)
     for name, title, listeners, albums in rows:
         for album in albums.split():
@@ -161,7 +168,7 @@ class IdsTest(unittest.TestCase):
         }
         folder = Path(SCRATCH.name)
         (folder / "isrcs.csv").write_text("".join(f"isrc:{name},{recording}\n" for name, recording in known.items()))
-        for source in ("deezer_albums", "deezer_artists"):
+        for source in ("recording_urls", "album_urls", "artist_urls"):
             (folder / f"{source}.csv").write_text(f"none,{UUID(int=0)}\n")
         with mock.patch.object(build, "work", folder), mock.patch.object(ids, "work", folder):
             con = build.connect()
@@ -180,6 +187,53 @@ class IdsTest(unittest.TestCase):
         found = con.execute("SELECT key, artist::VARCHAR, album::VARCHAR FROM fresh WHERE recording IS NOT NULL").fetchall()
         self.assertEqual({key: (artist, album) for key, artist, album in found},
                          {f"isrc:{name}": expected[recording] for name, recording in known.items()})
+
+    def test_collects_streaming_platform_recording_album_and_artist_keys(self):
+        rows = [("one", "Song", 900, "album")]
+        known = recording_ids(rows)
+        rec = known["one"]
+        album = ALBUM_IDS["album"]
+        folder = Path(SCRATCH.name)
+        (folder / "isrcs.csv").write_text(f"isrc:GBAYE9701371,{rec}\n")
+        (folder / "recording_urls.csv").write_text(
+            f"spotify-track:4uLU6hMCjMI75M1A2tKUQC,{rec}\n"
+            f"youtube-track:dQw4w9WgXcQ,{rec}\n"
+            f"bandcamp-track:radiohead/let-down,{rec}\n"
+        )
+        (folder / "album_urls.csv").write_text(
+            f"spotify-album:6dVIqQ8qmQ5GBnJ9shOYGE,{album}\n"
+            f"apple-album:1097861387,{album}\n"
+            f"tidal-album:77610756,{album}\n"
+            f"bandcamp-album:radiohead/ok-computer,{album}\n"
+        )
+        (folder / "artist_urls.csv").write_text(
+            f"spotify-artist:4Z8W4fKeB5YxbusRsdQVPb,{ARTIST}\n"
+            f"apple-artist:657515,{ARTIST}\n"
+            f"bandcamp-artist:radiohead,{ARTIST}\n"
+            f"youtube-artist:UCq19-LqvG35A-30oyAiPiqA,{ARTIST}\n"
+        )
+        with mock.patch.object(build, "work", folder), mock.patch.object(ids, "work", folder):
+            con = build.connect()
+            fill(con, rows)
+            con.close()
+            con = ids.connect()
+            self.addCleanup(con.close)
+            ids.collect(con, folder)
+        found = {
+            key: (str(r) if r else None, str(a) if a else None, str(ar))
+            for key, r, a, ar in con.execute("SELECT key, recording, album, artist FROM fresh").fetchall()
+        }
+        self.assertEqual(found["spotify-track:4uLU6hMCjMI75M1A2tKUQC"], (rec, album, ARTIST))
+        self.assertEqual(found["youtube-track:dQw4w9WgXcQ"], (rec, album, ARTIST))
+        self.assertEqual(found["bandcamp-track:radiohead/let-down"], (rec, album, ARTIST))
+        self.assertEqual(found["spotify-album:6dVIqQ8qmQ5GBnJ9shOYGE"], (None, album, ARTIST))
+        self.assertEqual(found["apple-album:1097861387"], (None, album, ARTIST))
+        self.assertEqual(found["tidal-album:77610756"], (None, album, ARTIST))
+        self.assertEqual(found["bandcamp-album:radiohead/ok-computer"], (None, album, ARTIST))
+        self.assertEqual(found["spotify-artist:4Z8W4fKeB5YxbusRsdQVPb"], (None, None, ARTIST))
+        self.assertEqual(found["apple-artist:657515"], (None, None, ARTIST))
+        self.assertEqual(found["bandcamp-artist:radiohead"], (None, None, ARTIST))
+        self.assertEqual(found["youtube-artist:UCq19-LqvG35A-30oyAiPiqA"], (None, None, ARTIST))
 
 
 if __name__ == "__main__":

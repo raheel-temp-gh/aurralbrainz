@@ -1,4 +1,4 @@
-SELECT DISTINCT INITCAP(parent.name), INITCAP(child.name)
+SELECT DISTINCT parent.name, child.name
   FROM l_genre_genre
          JOIN link ON link.id = l_genre_genre.link
          JOIN link_type ON link_type.id = link.link_type

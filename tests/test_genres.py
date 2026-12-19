@@ -204,6 +204,41 @@ class GenresTest(unittest.TestCase):
         self.assertEqual([t["year"] for t in artists[0]["tracks"]], [1962, 1971, 1962])
         self.assertEqual(artists[0]["tracks"][1]["recordingId"], artist_id(11))
 
+    def test_ranked_tracks_excludes_va_compilations_and_uses_original_release_year(self):
+        from playlist_pools import ranked_tracks
+
+        va_id = "89ad4ac3-39f7-470e-963a-56509c546377"
+        artist = artist_id(1)
+        spec_core = ", ".join(f'"{c}" {k}' for c, k in build.SCHEMAS["core"][1].items())
+        spec_sum = ", ".join(f'"{c}" {k}' for c, k in build.SCHEMAS["summaries"][1].items())
+        spec_rec = ", ".join(f'"{c}" {k}' for c, k in build.SCHEMAS["recordings"][1].items())
+        self.con.execute(f"CREATE OR REPLACE TABLE core ({spec_core})")
+        self.con.execute(f"CREATE OR REPLACE TABLE summaries ({spec_sum})")
+        self.con.execute(f"CREATE OR REPLACE TABLE recordings ({spec_rec})")
+        self.con.execute("CREATE OR REPLACE TABLE piece_tracks (artist UUID, tracks JSON)")
+        self.con.execute("INSERT INTO core (id, name, genres) VALUES (?, 'Classic Band', ['Rock'])", [artist])
+        self.con.execute(
+            "INSERT INTO summaries (rg, title, type, secondaryTypes, releaseStatuses, firstReleaseDate, artistId, bootlegOnly) VALUES "
+            "(?, 'Music of the Millennium II', 'Album', [], ['Official'], '2002-01-01', ?, false), "
+            "(?, 'Heavy Traffic', 'Album', [], ['Official'], '2002-09-23', ?, false), "
+            "(?, 'Original LP', 'Album', [], ['Official'], '1977-10-01', ?, false)",
+            [artist_id(10), va_id, artist_id(11), artist, artist_id(12), artist],
+        )
+        self.con.execute(
+            "INSERT INTO recordings VALUES "
+            "(?, 'The Joker', ?, 200000, ?, true), "
+            "(?, 'Rocking All Over the World', ?, 200000, ?, true), "
+            "(?, 'Rocking All Over the World', ?, 200000, ?, true)",
+            [artist_id(20), artist_id(10), artist, artist_id(21), artist_id(11), artist, artist_id(22), artist_id(12), artist],
+        )
+        self.con.execute("INSERT INTO piece_tracks VALUES (?, ?)", [artist, json.dumps([
+            {"recordingId": artist_id(20), "title": "The Joker", "albumId": artist_id(10), "durationMs": 200000, "listeners": 8000},
+            {"recordingId": artist_id(21), "title": "Rocking All Over the World", "albumId": artist_id(11), "durationMs": 200000, "listeners": 2000},
+        ])])
+        tracks = ranked_tracks(self.con, {artist})[artist]["tracks"]
+        self.assertEqual([t["title"] for t in tracks], ["Rocking All Over the World"])
+        self.assertEqual(tracks[0]["year"], 1977)
+
     def test_publish_genres_writes_ranked_genre_and_index(self):
         counts_path, subgenres_path = seed(
             self.con,
@@ -240,6 +275,86 @@ class GenresTest(unittest.TestCase):
                 {"key": "punk-rock", "name": "Punk Rock", "artists": 1},
             ],
         )
+
+    def test_format_genre_name_and_order_preserving_format_genres(self):
+        self.assertEqual(genres.format_genre_name("children's music"), "Children's Music")
+        self.assertEqual(genres.format_genre_name("kayōkyoku"), "Kayōkyoku")
+        self.assertEqual(genres.format_genre_name("edm"), "EDM")
+        self.assertEqual(genres.format_genre_name("aor"), "AOR")
+        self.assertEqual(genres.format_genre_name("uk garage"), "UK Garage")
+        self.assertEqual(genres.format_genre_name("hi-nrg"), "Hi-NRG")
+        self.assertEqual(genres.format_genre_name("black 'n' roll"), "Black 'n' Roll")
+        self.assertEqual(genres.format_genre_name("canzone d'autore"), "Canzone d'Autore")
+        self.assertEqual(genres.format_genre_name("funk de bh"), "Funk de BH")
+        self.assertEqual(genres.format_genre_name("rock and roll"), "Rock and Roll")
+        self.assertEqual(genres.format_genre_name("5th wave emo"), "5th Wave Emo")
+        self.assertEqual(
+            genres.format_genres(["rock", "Pop-Rock", "pop rock", "indie rock", "edm"]),
+            ["Rock", "Pop-Rock", "Indie Rock", "EDM"],
+        )
+
+    def test_sync_entity_genres_ranks_updates_and_clears_removed_genres(self):
+        spec_core = ", ".join(f'"{c}" {k}' for c, k in build.SCHEMAS["core"][1].items())
+        spec_album = ", ".join(f'"{c}" {k}' for c, k in build.SCHEMAS["album_docs"][1].items()) + build.EXTRA_COLUMNS["album_docs"]
+        self.con.execute(f"CREATE OR REPLACE TABLE core ({spec_core})")
+        self.con.execute(f"CREATE OR REPLACE TABLE album_docs ({spec_album})")
+
+        a1, a2, rg1, rg2 = artist_id(1), artist_id(2), artist_id(10), artist_id(11)
+        self.con.execute(
+            "INSERT INTO core VALUES (?, 'Bowie', NULL, ['Alternative Rock', 'Rock'], ?), (?, 'Removed', NULL, ['Punk'], ?)",
+            [
+                a1, json.dumps({"id": a1, "genres": ["Alternative Rock", "Rock"]}),
+                a2, json.dumps({"id": a2, "genres": ["Punk"]}),
+            ],
+        )
+        self.con.execute(
+            "INSERT INTO album_docs (rg, doc, aliases, dirty) VALUES (?, ?, [], false), (?, ?, [], false)",
+            [
+                rg1, json.dumps({"id": rg1, "genres": ["Alternative Rock", "Children'S Music"]}),
+                rg2, json.dumps({"id": rg2, "genres": ["Rock"]}),
+            ],
+        )
+
+        artist_csv = self.folder / "artist_counts.csv"
+        with artist_csv.open("w", newline="") as handle:
+            writer = csv.writer(handle)
+            writer.writerow([a1, "Rock", 40])
+            writer.writerow([a1, "AOR", 15])
+            writer.writerow([a1, "Ambient", 15])
+        rg_csv = self.folder / "rg_counts.csv"
+        with rg_csv.open("w", newline="") as handle:
+            writer = csv.writer(handle)
+            writer.writerow([rg1, "Children's Music", 12])
+            writer.writerow([rg1, "Pop", 4])
+
+        preview = genres.sync_entity_genres(self.con, artist_csv, rg_csv, dry_run=True)
+        self.assertEqual(preview, {"artists": 2, "albums": 2})
+        self.assertEqual(
+            self.con.execute("SELECT dirty FROM album_docs WHERE rg = ?", [rg1]).fetchone()[0],
+            False,
+        )
+
+        result = genres.sync_entity_genres(self.con, artist_csv, rg_csv)
+        self.assertEqual(result, {"artists": 2, "albums": 2})
+
+        core_rows = {
+            row[0]: (row[1], json.loads(row[2])["genres"])
+            for row in self.con.execute("SELECT id::VARCHAR, genres, doc FROM core").fetchall()
+        }
+        self.assertEqual(core_rows[a1], (["Rock", "Ambient", "AOR"], ["Rock", "Ambient", "AOR"]))
+        self.assertEqual(core_rows[a2], ([], []))
+
+        album_rows = {
+            row[0]: (json.loads(row[1])["genres"], row[2])
+            for row in self.con.execute("SELECT rg::VARCHAR, doc, dirty FROM album_docs").fetchall()
+        }
+        self.assertEqual(album_rows[rg1], (["Children's Music", "Pop"], True))
+        self.assertEqual(album_rows[rg2], ([], True))
+
+        # Running again with identical counts is a no-op.
+        self.con.execute("UPDATE album_docs SET dirty = false")
+        second = genres.sync_entity_genres(self.con, artist_csv, rg_csv)
+        self.assertEqual(second, {"artists": 0, "albums": 0})
 
 
 if __name__ == "__main__":

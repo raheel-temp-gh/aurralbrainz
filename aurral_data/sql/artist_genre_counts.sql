@@ -1,4 +1,4 @@
-SELECT artist.gid, INITCAP(genre.name), artist_tag.count
+SELECT artist.gid, genre.name, artist_tag.count
   FROM artist_tag
          JOIN tag ON tag.id = artist_tag.tag
          JOIN genre ON genre.name = tag.name

@@ -28,18 +28,28 @@ def weekly_audience(con: duckdb.DuckDBPyConnection, folder: Path, today: date) -
         SELECT day, count(*) FROM read_parquet(?) WHERE day BETWEEN ? AND ?
         GROUP BY day ORDER BY day DESC
     """, [files, today - timedelta(days=20), today]).fetchall()
-    if len(days) < 15:
+    if len(days) < 13:
         return None
     end = days[0][0]
-    counts = [n for day, n in days if end - timedelta(days=14) <= day < end]
-    if (today - end).days > 5 or len(counts) != 14 or min(counts) < max(counts) * .3:
+    if (today - end).days > 5:
+        return None
+    window = [(day, n) for day, n in days if end - timedelta(days=14) <= day < end]
+    if len(window) < 12:
+        return None
+    counts = sorted(n for _, n in window)
+    median = counts[len(counts) // 2]
+    healthy = [day for day, n in window if n >= median * 0.3]
+    boundary = end - timedelta(days=7)
+    current_days = [day for day in healthy if day >= boundary]
+    prior_days = [day for day in healthy if day < boundary]
+    if len(current_days) < 5 or len(prior_days) < 5 or len(healthy) < 12:
         return None
     con.execute("""
         INSERT INTO audience
         SELECT recording, count(DISTINCT user_id) FILTER (WHERE day >= $boundary) AS current_week,
                count(DISTINCT user_id) FILTER (WHERE day < $boundary) AS prior_week
         FROM read_parquet($files)
-        WHERE day >= $start AND day < $end_date
+        WHERE day IN (SELECT unnest($healthy::DATE[]))
         GROUP BY recording HAVING current_week >= 5
-    """, {"files": files, "start": end - timedelta(days=14), "boundary": end - timedelta(days=7), "end_date": end})
+    """, {"files": files, "boundary": boundary, "healthy": healthy})
     return end - timedelta(days=1)

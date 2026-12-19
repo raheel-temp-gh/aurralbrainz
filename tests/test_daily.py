@@ -22,7 +22,11 @@ class DailyTest(unittest.TestCase):
 case "${2:-}" in
     watermark) echo next ;;
     artists|genres|fresh|pool-stats|albums) echo "$2 ${UPLOAD_LIMIT:-100000}" >> limits ;;
-    sync) if [ "$(basename "$1")" = ids.py ] && [ "${DRY_RUN:-0}" != 1 ]; then
+    sync) if [ "$(basename "$1")" = related.py ]; then
+        echo attempt >> related
+        exit "${RELATED_RESULT:-0}"
+    fi
+    if [ "$(basename "$1")" = ids.py ] && [ "${DRY_RUN:-0}" != 1 ]; then
         [ "${HOLD_IDS:-0}" = 0 ] || exit 3
         echo changed > ids
     fi ;;
@@ -57,6 +61,13 @@ echo "${2:-}" >> steps
         self.assertFalse((self.root / "status").exists())
         self.assertFalse((self.root / "saved").exists())
         self.assertIn("albums", (self.root / "steps").read_text())
+
+    def test_related_recordings_retry_until_published_once_per_month(self):
+        self.assertEqual(self.daily(RELATED_RESULT="1").returncode, 0)
+        self.assertFalse((self.state / "related-month").exists())
+        self.assertEqual(self.daily().returncode, 0)
+        self.assertEqual(self.daily().returncode, 0)
+        self.assertEqual((self.root / "related").read_text().splitlines(), ["attempt", "attempt"])
 
     def test_backup_includes_this_runs_ids(self):
         result = self.daily()

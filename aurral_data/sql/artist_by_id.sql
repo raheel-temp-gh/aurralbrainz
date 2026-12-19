@@ -51,12 +51,13 @@ SELECT
                  JOIN l_artist_url ON l_artist_url.entity0 = artist.id AND l_artist_url.entity1 = url.id
       ) AS Links,
       array(
-        SELECT INITCAP(genre.name)
+        SELECT genre.name
           FROM genre
                  JOIN tag ON genre.name = tag.name
                  JOIN artist_tag ON artist_tag.tag = tag.id
          WHERE artist_tag.artist = artist.id
            AND artist_tag.count > 0
+         ORDER BY artist_tag.count DESC, genre.name COLLATE "C" ASC
       ) AS Genres
       FROM artist
              LEFT JOIN artist_type ON artist.type = artist_type.id

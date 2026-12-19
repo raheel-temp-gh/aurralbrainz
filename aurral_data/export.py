@@ -57,8 +57,22 @@ async def export_artists(db: asyncpg.Pool, ids: list[str]) -> None:
         albums: dict[str, list[dict]] = {}
         for row in await db.fetch(query("artist_release_groups"), batch):
             albums.setdefault(str(row["artist"]), []).append({"Id": str(row["gid"])})
+        relations: dict[str, list[dict]] = {}
+        for row in await db.fetch(query("artist_relations"), batch):
+            entry = {
+                "id": str(row["related_id"]),
+                "name": row["related_name"],
+                "relation": row["relation"],
+                "attributes": list(row["attributes"] or ()),
+                "beginYear": row["begin_year"],
+                "endYear": row["end_year"],
+                "ended": bool(row["ended"]),
+            }
+            relations.setdefault(str(row["artist"]), []).append(entry)
         for artist in await artists_by_id(db, batch):
             artist["Albums"] = albums.get(artist["id"], [])
+            if artist["id"] in relations:
+                artist["Relations"] = relations[artist["id"]]
             emit("artist", artist)
 
 
@@ -67,6 +81,28 @@ async def export_albums(db: asyncpg.Pool, ids: list[str]) -> None:
         batch = ids[start:start + BATCH]
         albums = [with_links(json.loads(row["album"])) for row in await db.fetch(query("release_group_by_id"), batch)]
         credits = {str(row["track"]): json.loads(row["credits"]) for row in await db.fetch(query("track_credits"), batch)}
+        liner_credits: dict[str, dict[str, list[dict]]] = {}
+        liner_relations: dict[str, dict[str, dict]] = {}
+        for row in await db.fetch(query("recording_liner_notes"), batch):
+            rg = str(row["rg"])
+            rec = str(row["recording"])
+            kind = row["entry_kind"]
+            if kind == "credit":
+                liner_credits.setdefault(rg, {}).setdefault(rec, []).append({
+                    "role": row["role"],
+                    "artistId": str(row["target_id"]),
+                    "artistName": row["target_name"],
+                    "attributes": list(row["attributes"] or ()),
+                })
+            elif kind in ("samples", "sampledBy", "remixOf"):
+                liner_relations.setdefault(rg, {}).setdefault(rec, {}).setdefault(kind, []).append({
+                    "recordingId": str(row["target_id"]),
+                    "title": row["target_name"],
+                    "artistId": str(row["extra_id"]) if row["extra_id"] else None,
+                    "artistName": row["extra_name"] or "",
+                })
+            elif kind == "cover":
+                liner_relations.setdefault(rg, {}).setdefault(rec, {})["isCover"] = True
         credited = sorted({gid for album in albums for gid in album["artistids"]})
         artists = {artist["id"]: artist for offset in range(0, len(credited), BATCH)
                    for artist in await artists_by_id(db, credited[offset:offset + BATCH])}
@@ -76,6 +112,10 @@ async def export_albums(db: asyncpg.Pool, ids: list[str]) -> None:
             for release in album["releases"]:
                 for track in release["tracks"]:
                     track["credits"] = credits.get(track["id"], [])
+            if album["id"] in liner_credits:
+                album["recordingCredits"] = liner_credits[album["id"]]
+            if album["id"] in liner_relations:
+                album["recordingRelations"] = liner_relations[album["id"]]
             emit("album", album)
 
 

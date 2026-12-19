@@ -31,6 +31,10 @@ CREATE TABLE IF NOT EXISTS aliases (
     alias TEXT PRIMARY KEY,
     target TEXT NOT NULL
 ) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS genres (
+    key TEXT PRIMARY KEY,
+    genres TEXT NOT NULL
+) WITHOUT ROWID;
 """
 
 SEED_DICT_HEADER = (
@@ -121,6 +125,7 @@ def write_docs_delta(
     docs: list[tuple[str, bytes, int, str]],
     aliases: list[tuple[str, str]],
     meta: list[tuple[str, bytes]] = (),
+    genres: list[tuple[str, str]] = (),
 ) -> None:
     if path.exists():
         path.unlink()
@@ -132,6 +137,7 @@ def write_docs_delta(
         CREATE TABLE meta (key TEXT PRIMARY KEY, value BLOB NOT NULL);
         CREATE TABLE docs (key TEXT PRIMARY KEY, body BLOB NOT NULL, codec INTEGER NOT NULL, etag TEXT NOT NULL);
         CREATE TABLE aliases (alias TEXT PRIMARY KEY, target TEXT NOT NULL);
+        CREATE TABLE genres (key TEXT PRIMARY KEY, genres TEXT NOT NULL);
         """
     )
     if meta:
@@ -140,6 +146,8 @@ def write_docs_delta(
         db.executemany("INSERT OR REPLACE INTO docs VALUES (?, ?, ?, ?)", docs)
     if aliases:
         db.executemany("INSERT OR REPLACE INTO aliases VALUES (?, ?)", aliases)
+    if genres:
+        db.executemany("INSERT OR REPLACE INTO genres VALUES (?, ?)", genres)
     db.commit()
     db.close()
 

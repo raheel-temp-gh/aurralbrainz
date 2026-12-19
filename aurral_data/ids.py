@@ -13,7 +13,7 @@ from songs import PICK
 
 SQL = Path(__file__).resolve().parent / "sql"
 DSN = os.environ.get("MUSICBRAINZ_DSN", "postgresql://musicbrainz:musicbrainz@127.0.0.1:5432/musicbrainz_db")
-SOURCES = ("isrcs", "deezer_albums", "deezer_artists")
+SOURCES = ("isrcs", "recording_urls", "album_urls", "artist_urls")
 SEND_LIMIT = int(os.environ.get("IDS_LIMIT", "200000"))
 CHUNK_ROWS = 100_000
 SCHEMA = "CREATE TABLE IF NOT EXISTS ids (key TEXT PRIMARY KEY, recording BLOB, album BLOB, artist BLOB NOT NULL) WITHOUT ROWID;"
@@ -45,30 +45,35 @@ def collect(con: duckdb.DuckDBPyConnection, folder: Path) -> None:
         WITH albums AS (
             SELECT DISTINCT ON (rg) rg, type, secondaryTypes, artistId FROM build.summaries WHERE NOT bootlegOnly
         ),
+        recording_keys AS (
+            SELECT key, gid FROM isrcs
+            UNION ALL
+            SELECT key, gid FROM recording_urls
+        ),
         homes AS (
             SELECT r.recording, arg_max(r.rg, {PICK}) AS album, arg_max(r.artist, {PICK}) AS artist
             FROM build.recordings r JOIN albums s ON s.rg = r.rg
-            WHERE r.artist IS NOT NULL AND r.recording IN (SELECT gid FROM isrcs)
+            WHERE r.artist IS NOT NULL AND r.recording IN (SELECT gid FROM recording_keys)
             GROUP BY r.recording
         ),
         plays AS (
             SELECT recording, max(listeners) AS listeners FROM build.recording_stats GROUP BY recording
         )
         SELECT * FROM (
-            SELECT isrcs.key, isrcs.gid AS recording, homes.album, homes.artist
-            FROM isrcs JOIN homes ON homes.recording = isrcs.gid LEFT JOIN plays ON plays.recording = isrcs.gid
-            QUALIFY row_number() OVER (PARTITION BY isrcs.key ORDER BY coalesce(plays.listeners, 0) DESC, isrcs.gid) = 1
+            SELECT rk.key, rk.gid AS recording, homes.album, homes.artist
+            FROM recording_keys rk JOIN homes ON homes.recording = rk.gid LEFT JOIN plays ON plays.recording = rk.gid
+            QUALIFY row_number() OVER (PARTITION BY rk.key ORDER BY coalesce(plays.listeners, 0) DESC, rk.gid) = 1
         )
         UNION ALL
-        SELECT deezer_albums.key, NULL, min(albums.rg), min_by(albums.artistId, albums.rg)
-        FROM deezer_albums JOIN albums ON albums.rg = deezer_albums.gid
+        SELECT album_urls.key, NULL, min(albums.rg), min_by(albums.artistId, albums.rg)
+        FROM album_urls JOIN albums ON albums.rg = album_urls.gid
         WHERE albums.artistId IS NOT NULL
-        GROUP BY deezer_albums.key
+        GROUP BY album_urls.key
         UNION ALL
-        SELECT deezer_artists.key, NULL, NULL, min(deezer_artists.gid)
-        FROM deezer_artists
-        WHERE deezer_artists.gid IN (SELECT id FROM build.core)
-        GROUP BY deezer_artists.key
+        SELECT artist_urls.key, NULL, NULL, min(artist_urls.gid)
+        FROM artist_urls
+        WHERE artist_urls.gid IN (SELECT id FROM build.core)
+        GROUP BY artist_urls.key
     """)
     con.execute("""
         CREATE OR REPLACE TEMP TABLE changed AS

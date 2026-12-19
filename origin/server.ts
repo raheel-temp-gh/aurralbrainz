@@ -14,7 +14,8 @@ const FTS_WINDOW = 120;
 const EXACT_WINDOW = 25;
 const MAX_TOKENS = 8;
 const MAX_ID_KEYS = 100;
-const ID_KEY = /^(?:isrc:[A-Z0-9]{12}|deezer-(?:album|artist):\d{1,20})$/;
+const ID_KEY =
+  /^(?:isrc:[A-Z0-9]{12}|(?:deezer|apple|tidal)-(?:album|artist|track):\d{1,20}|spotify-(?:album|artist|track):[A-Za-z0-9]{22}|bandcamp-artist:[a-z0-9][a-z0-9-]{0,62}|bandcamp-(?:album|track):[a-z0-9][a-z0-9-]{0,62}\/[a-z0-9_-]{1,128}|youtube-artist:UC[A-Za-z0-9_-]{22}|youtube-track:[A-Za-z0-9_-]{11})$/;
 
 const DOC_CACHE_CONTROL = "public, max-age=86400, stale-while-revalidate=86400";
 const FRESH_CACHE_CONTROL = "public, max-age=21600, stale-while-revalidate=86400";
@@ -807,6 +808,20 @@ function searchAlbums(db: DatabaseSync, query: string, limit: number, artist = "
     .map((entry) => entry.item);
 }
 
+function trackItem(row: TrackRow): SearchTrack {
+  return {
+    recordingId: row.id,
+    title: row.title,
+    artistId: row.artist_id,
+    artistName: row.artist_name,
+    albumId: row.album_id,
+    albumTitle: row.album_title,
+    cover: row.cover,
+    durationMs: row.duration_ms,
+    listeners: row.listeners,
+  };
+}
+
 function searchTracks(db: DatabaseSync, query: string, limit: number, artist = ""): SearchTrack[] {
   const queryKey = foldKey(query);
   if (!queryKey) return [];
@@ -862,17 +877,7 @@ function searchTracks(db: DatabaseSync, query: string, limit: number, artist = "
   return [...seen.values()]
     .map((row) => ({
       score: scoreTrack(row, queryKey, tokens, artistTokens),
-      item: {
-        recordingId: row.id,
-        title: row.title,
-        artistId: row.artist_id,
-        artistName: row.artist_name,
-        albumId: row.album_id,
-        albumTitle: row.album_title,
-        cover: row.cover,
-        durationMs: row.duration_ms,
-        listeners: row.listeners,
-      } satisfies SearchTrack,
+      item: trackItem(row),
     }))
     .sort((left, right) => right.score - left.score || right.item.listeners - left.item.listeners)
     .slice(0, limit)
@@ -911,6 +916,230 @@ function toLegacyAlbum(album: SearchAlbum) {
 const toUuid = (hex: string) =>
   hex ? hex.replace(/^(.{8})(.{4})(.{4})(.{4})(.{12})$/, "$1-$2-$3-$4-$5") : null;
 
+function relatedTracks(stores: Stores, recording: string) {
+  const key = Buffer.from(recording.replaceAll("-", ""), "hex");
+  const row = stores.tracks.prepare("SELECT matches FROM related WHERE recording = ?").get(key);
+  const bytes = asBytes(row?.matches);
+  if (!bytes) return [];
+  const matches = Buffer.from(bytes);
+  const ids: string[] = [];
+  const scores = new Map<string, number>();
+  for (let offset = 0; offset < matches.length; offset += 18) {
+    const id = toUuid(matches.toString("hex", offset, offset + 16));
+    if (!id) continue;
+    ids.push(id);
+    scores.set(id, matches.readUInt16BE(offset + 16) / 65535);
+  }
+  const tracks = stores.tracks.prepare(
+    "SELECT t.* FROM json_each(?) m JOIN tracks t ON t.id = m.value ORDER BY m.key",
+  ).all(JSON.stringify(ids)).map(toTrackRow);
+  const genres = new Map(stores.artists.prepare(
+    "SELECT id, genres FROM artists WHERE id IN (SELECT value FROM json_each(?))",
+  ).all(JSON.stringify(tracks.map((track) => track.artist_id))).map((artist) =>
+    [asString(artist.id), parseJsonArray(asString(artist.genres))] as const
+  ));
+  return tracks.map((track) => ({
+    ...trackItem(track),
+    genres: genres.get(track.artist_id ?? "") ?? [],
+    score: scores.get(track.id),
+  }));
+}
+
+const UUID_KEY = /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i;
+
+const GENRE_ACRONYMS: Record<string, string> = {
+  aor: "AOR",
+  asmr: "ASMR",
+  bh: "BH",
+  c86: "C86",
+  diy: "DIY",
+  dnb: "DnB",
+  eai: "EAI",
+  ebm: "EBM",
+  edm: "EDM",
+  fm: "FM",
+  idm: "IDM",
+  midi: "MIDI",
+  mpb: "MPB",
+  nrg: "NRG",
+  nwobhm: "NWOBHM",
+  opm: "OPM",
+  ost: "OST",
+  "r&b": "R&B",
+  rkt: "RKT",
+  tbm: "TBM",
+  uk: "UK",
+  uk82: "UK82",
+  ukg: "UKG",
+  us: "US",
+};
+
+const GENRE_CONNECTORS = new Set([
+  "'n'",
+  "a",
+  "à",
+  "and",
+  "au",
+  "aux",
+  "da",
+  "das",
+  "de",
+  "del",
+  "des",
+  "di",
+  "do",
+  "dos",
+  "du",
+  "e",
+  "el",
+  "en",
+  "et",
+  "in",
+  "la",
+  "le",
+  "les",
+  "of",
+  "on",
+  "the",
+  "to",
+  "y",
+]);
+
+function formatGenrePart(part: string): string {
+  const low = part.toLowerCase();
+  if (low in GENRE_ACRONYMS) return GENRE_ACRONYMS[low]!;
+  if (low.startsWith("d'") && low.length > 2) return `d'${formatGenrePart(low.slice(2))}`;
+  if (!low) return "";
+  return low[0]!.toUpperCase() + low.slice(1);
+}
+
+export function formatGenreName(raw: string): string {
+  const cleaned = raw.normalize("NFKC").replace(/\s+/g, " ").trim();
+  if (!cleaned) return "";
+  return cleaned
+    .split(" ")
+    .map((word, index) => {
+      const low = word.toLowerCase();
+      if (index > 0 && GENRE_CONNECTORS.has(low)) return low;
+      if (low in GENRE_ACRONYMS) return GENRE_ACRONYMS[low]!;
+      return word.split("-").map(formatGenrePart).join("-");
+    })
+    .join(" ");
+}
+
+function formatGenreList(values: unknown): string[] {
+  if (!Array.isArray(values)) return [];
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const item of values) {
+    if (typeof item !== "string") continue;
+    const formatted = formatGenreName(item);
+    const key = formatted.toLowerCase().replace(/[\s_-]+/g, "");
+    if (!formatted || !key || seen.has(key)) continue;
+    seen.add(key);
+    out.push(formatted);
+  }
+  return out;
+}
+
+function parseUuidCsv(raw: string | null): string[] {
+  return [...new Set((raw ?? "").split(",").map((id) => id.trim().toLowerCase()))]
+    .filter((id) => UUID_KEY.test(id))
+    .sort();
+}
+
+function lookupEntityGenres(
+  stores: Stores,
+  kind: "album" | "artist",
+  ids: string[],
+  hasGenresTable: boolean,
+): Record<string, string[]> {
+  const out: Record<string, string[]> = {};
+  const genreStmt = hasGenresTable
+    ? stores.docs.prepare(
+        "SELECT genres FROM genres WHERE key = coalesce((SELECT target FROM aliases WHERE alias = ?), ?)",
+      )
+    : null;
+  for (const id of ids) {
+    const key = `v1/${kind}/${id}`;
+    if (genreStmt) {
+      const row = genreStmt.get(key, key) as RawRow | undefined;
+      if (row && typeof row.genres === "string") {
+        out[id] = formatGenreList(parseJsonArray(row.genres));
+        continue;
+      }
+    }
+    const doc = getDocByKey(stores.docs, key);
+    if (!doc) continue;
+    try {
+      const parsed = JSON.parse(decodeDoc(doc, stores.zdict).toString("utf-8")) as Record<string, unknown>;
+      out[id] = formatGenreList(parsed.genres);
+    } catch {
+      continue;
+    }
+  }
+  return out;
+}
+
+function decodeAudioHints(bytes: Uint8Array) {
+  const f = (i: number) => Math.round(((bytes[i] ?? 0) / 255) * 1000) / 1000;
+  const danceable = f(0);
+  const acoustic = f(1);
+  const aggressive = f(2);
+  const electronic = f(3);
+  const happy = f(4);
+  const party = f(5);
+  const relaxed = f(6);
+  const sad = f(7);
+  const instrumental = f(8);
+  const bright = f(9);
+  const confidence = f(10);
+  const energy = Math.max(
+    0,
+    Math.min(100, Math.round((0.3 * danceable + 0.3 * aggressive + 0.2 * party + 0.2 * (1 - relaxed)) * 100)),
+  );
+  const valence = Math.max(
+    0,
+    Math.min(100, Math.round((0.45 * happy + 0.25 * party + 0.15 * bright + 0.15 * (1 - sad)) * 100)),
+  );
+  return {
+    energy,
+    valence,
+    danceable,
+    acoustic,
+    aggressive,
+    electronic,
+    happy,
+    party,
+    relaxed,
+    sad,
+    instrumental,
+    bright,
+    confidence,
+  };
+}
+
+function lookupAudioHints(db: DatabaseSync, ids: string[]) {
+  if (!db.prepare("SELECT 1 FROM sqlite_master WHERE name = 'audio_hints'").get()) {
+    return {};
+  }
+  const buffers = ids.map((id) => Buffer.from(id.replaceAll("-", ""), "hex"));
+  const rows = db
+    .prepare(
+      `SELECT lower(hex(recording)) AS recording, features FROM audio_hints WHERE recording IN (${buffers.map(() => "?").join(", ")})`,
+    )
+    .all(...buffers) as RawRow[];
+  const out: Record<string, ReturnType<typeof decodeAudioHints>> = {};
+  for (const row of rows) {
+    const id = toUuid(asString(row.recording));
+    const bytes = asBytes(row.features);
+    if (id && bytes && bytes.byteLength === 11) {
+      out[id] = decodeAudioHints(bytes);
+    }
+  }
+  return out;
+}
+
 function lookupIds(db: DatabaseSync, keys: string[]) {
   const rows = db
     .prepare(
@@ -932,7 +1161,12 @@ function lookupIds(db: DatabaseSync, keys: string[]) {
 
 function cacheControlForDoc(key: string): string {
   if (key === "_meta/status.json") return "no-store";
-  if (key === "v1/playlists" || key.startsWith("v1/playlist-artists/")) {
+  if (
+    key === "v1/playlists" ||
+    key.startsWith("v1/playlist-artists/") ||
+    key === "v1/editorial" ||
+    key.startsWith("v1/editorial-artists/")
+  ) {
     return "public, max-age=3600, stale-while-revalidate=3600";
   }
   if (key === "v1/fresh-releases") return FRESH_CACHE_CONTROL;
@@ -1132,6 +1366,73 @@ export function createHandler(getStores: () => Stores, options: HandlerOptions =
         `SELECT body FROM shows ${query.sql} AND updated >= unixepoch('now', '-3 days')`,
       ).all(...query.args);
       sendBuffer(req, res, 200, Buffer.from(`{"shows":[${rows.map((row) => row.body).join(",")}]}`), "public, max-age=3600");
+      return;
+    }
+
+    const related = /^\/v1\/recording\/([a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12})\/similar$/i.exec(path);
+    if (related) {
+      if (!limiter.allow(`related:${clientIp(req)}`)) {
+        sendJson(req, res, 429, { error: "Too many requests" }, "no-store", { "Retry-After": "60" });
+        return;
+      }
+      if (!stores.tracks.prepare("SELECT 1 FROM sqlite_master WHERE name = 'related'").get()) {
+        sendJson(req, res, 404, { error: "Related recordings unavailable" }, "no-store");
+        return;
+      }
+      sendJson(req, res, 200, { tracks: relatedTracks(stores, related[1]) }, DOC_CACHE_CONTROL);
+      return;
+    }
+
+    if (path === "/v1/genre-lookup") {
+      const rawAlbums = parseUuidCsv(url.searchParams.get("albums"));
+      const rawArtists = parseUuidCsv(url.searchParams.get("artists"));
+      const albumIds = rawAlbums.slice(0, MAX_ID_KEYS);
+      const artistIds = rawArtists.slice(0, Math.max(0, MAX_ID_KEYS - albumIds.length));
+      if (albumIds.length === 0 && artistIds.length === 0) {
+        sendJson(req, res, 200, { albums: {}, artists: {} }, "no-store");
+        return;
+      }
+      if (!limiter.allow(`genre-lookup:${clientIp(req)}`)) {
+        sendJson(req, res, 429, { error: "Too many requests" }, "no-store", { "Retry-After": "60" });
+        return;
+      }
+      const hasGenresTable = Boolean(
+        stores.docs.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'genres'").get(),
+      );
+      sendJson(
+        req,
+        res,
+        200,
+        {
+          albums: lookupEntityGenres(stores, "album", albumIds, hasGenresTable),
+          artists: lookupEntityGenres(stores, "artist", artistIds, hasGenresTable),
+        },
+        DOC_CACHE_CONTROL,
+      );
+      return;
+    }
+
+    if (path === "/v1/audio") {
+      const ids = [...new Set((url.searchParams.get("ids") ?? "").split(",").map((id) => id.trim().toLowerCase()))]
+        .filter((id) => UUID_KEY.test(id))
+        .sort()
+        .slice(0, MAX_ID_KEYS);
+      if (ids.length === 0) {
+        sendJson(req, res, 200, { audio: {} }, "no-store");
+        return;
+      }
+      if (!limiter.allow(`audio:${clientIp(req)}`)) {
+        sendJson(req, res, 429, { error: "Too many requests" }, "no-store", { "Retry-After": "60" });
+        return;
+      }
+      const hasTable = Boolean(stores.tracks.prepare("SELECT 1 FROM sqlite_master WHERE name = 'audio_hints'").get());
+      sendJson(
+        req,
+        res,
+        200,
+        { audio: hasTable ? lookupAudioHints(stores.tracks, ids) : {} },
+        hasTable ? DOC_CACHE_CONTROL : "no-store",
+      );
       return;
     }
 
