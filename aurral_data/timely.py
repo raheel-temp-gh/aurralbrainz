@@ -9,6 +9,7 @@ from editorial import Edition, friday, unique_tracks
 from genres import genre_key
 from listenbrainz.recent import weekly_audience
 from playlist_pools import Genre, PLAYLIST_SIZE
+from songs import NOISE_TITLE_PATTERN, REISSUE_TITLE_PATTERN, song_key
 
 CHARTS = {
     "fresh": ("Radar Weekly", "Fresh {}"),
@@ -23,7 +24,7 @@ def timely_editions(con: duckdb.DuckDBPyConnection, pools: dict[str, Genre], fol
         return
     weekly_audience(con, folder, today)
     cutoff = friday(today)
-    cursor = con.execute("""
+    cursor = con.execute(f"""
         WITH candidates AS (
             SELECT r.recording FROM recordings r JOIN summaries s ON s.rg = r.rg
             WHERE s.firstReleaseDate BETWEEN $start AND $cutoff AND len(s.firstReleaseDate) = 10
@@ -31,25 +32,37 @@ def timely_editions(con: duckdb.DuckDBPyConnection, pools: dict[str, Genre], fol
             UNION SELECT recording FROM audience
         ), originals AS (
             SELECT r.recording, r.artist, r.title, r.durationMs, s.rg, s.title AS album, s.cover,
-                   s.firstReleaseDate AS released, s.type = 'Single' AS single
+                   s.firstReleaseDate AS released, s.type = 'Single' AS single, {song_key("r.title")} AS song
             FROM candidates JOIN recordings r USING (recording) JOIN summaries s ON s.rg = r.rg
             WHERE r.official AND NOT s.bootlegOnly AND s.firstReleaseDate <= $today
               AND length(trim(r.title)) > 0 AND length(trim(s.title)) > 0
+              AND NOT regexp_matches(r.title, $noise, 'i')
               AND (r.durationMs IS NULL OR r.durationMs >= 60000)
               AND s.type IN ('Album', 'EP', 'Single') AND len(s.secondaryTypes) = 0
               AND r.artist NOT IN (SELECT unnest($excluded::UUID[]))
             QUALIFY row_number() OVER (PARTITION BY r.recording ORDER BY s.firstReleaseDate, r.rg) = 1
+        ), prior_songs AS (
+            SELECT DISTINCT r.artist, {song_key("r.title")} AS song
+            FROM recordings r JOIN summaries s ON s.rg = r.rg
+            WHERE r.artist IN (SELECT DISTINCT artist FROM originals WHERE released BETWEEN $start AND $cutoff)
+              AND r.official AND NOT s.bootlegOnly AND s.firstReleaseDate < $prior_cutoff
+              AND length(s.firstReleaseDate) >= 4
         ), stats AS (
             SELECT o.*, coalesce(w.current_week, 0) AS plays, coalesce(w.prior_week, 0) AS previous,
-                   coalesce(a.listeners, 0) AS reach, coalesce(t.listeners, 0) AS listeners
+                   coalesce(a.listeners, 0) AS reach, coalesce(t.listeners, 0) AS listeners,
+                   (ps.artist IS NOT NULL) AS older_song
             FROM originals o LEFT JOIN audience w USING (recording)
             LEFT JOIN artist_stats a USING (artist) LEFT JOIN recording_stats t USING (recording)
+            LEFT JOIN prior_songs ps ON ps.artist = o.artist AND ps.song = o.song
         ), scored AS (
             SELECT *, 'fresh' AS kind,
                    ((try_cast(released AS DATE) - $first_date) // 7) * 12
                    + ln(1 + plays) * 4 + ln(1 + listeners) + ln(1 + reach) + 2 * single::INT AS score
             FROM stats WHERE released BETWEEN $start AND $cutoff AND len(released) = 10
-              AND try_cast(released AS DATE) IS NOT NULL AND (reach >= 30 OR listeners >= 5 OR plays >= 5)
+              AND try_cast(released AS DATE) IS NOT NULL AND NOT older_song
+              AND NOT regexp_matches(title, $reissue, 'i')
+              AND NOT regexp_matches(album, $reissue, 'i')
+              AND (reach >= 30 OR listeners >= 5 OR plays >= 5)
             UNION ALL
             SELECT *, 'now' AS kind, plays + greatest(0, plays - previous) AS score
             FROM stats WHERE plays >= 5
@@ -68,7 +81,9 @@ def timely_editions(con: duckdb.DuckDBPyConnection, pools: dict[str, Genre], fol
         FROM leads JOIN core c ON c.id = artist WHERE length(trim(c.name)) > 0
         ORDER BY score DESC, recording
     """, {"start": (cutoff - timedelta(days=27)).isoformat(), "cutoff": cutoff.isoformat(),
-          "today": today.isoformat(), "first_date": cutoff - timedelta(days=27), "excluded": sorted(excluded)})
+          "prior_cutoff": (cutoff - timedelta(days=365)).isoformat(),
+          "today": today.isoformat(), "first_date": cutoff - timedelta(days=27),
+          "noise": NOISE_TITLE_PATTERN, "reissue": REISSUE_TITLE_PATTERN, "excluded": sorted(excluded)})
     groups = defaultdict(list)
     images = {}
     while batch := cursor.fetchmany(1000):

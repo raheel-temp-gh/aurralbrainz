@@ -31,6 +31,7 @@ db.close()
 
 "$PY" "$REPO/aurral_data/search_index.py" "$OUT_DIR" all
 "$PY" "$REPO/aurral_data/ids.py" seed-sqlite "$OUT_DIR/tracks.sqlite"
+"$PY" "$REPO/aurral_data/related.py" seed-sqlite "$OUT_DIR/tracks.sqlite"
 
 for kind in artists albums tracks; do
   "$PY" "$REPO/aurral_data/search_sync.py" record-state "$kind" "$OUT_DIR/$kind.sqlite"

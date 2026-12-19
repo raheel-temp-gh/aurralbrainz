@@ -8,7 +8,7 @@ import { createGunzip } from "node:zlib";
 const DEFAULT_MIN_FREE_BYTES = 2 * 1024 * 1024 * 1024;
 const BATCH_SIZE = 2000;
 
-export type ApplyMode = "docs" | "artists" | "albums" | "tracks" | "labels" | "ids" | "shows";
+export type ApplyMode = "docs" | "artists" | "albums" | "tracks" | "labels" | "ids" | "related" | "audio" | "shows";
 
 const SEARCH_TABLES = {
   artists: {
@@ -158,6 +158,10 @@ const DOCS_SCHEMA = `
     alias TEXT PRIMARY KEY,
     target TEXT NOT NULL
   ) WITHOUT ROWID;
+  CREATE TABLE IF NOT EXISTS genres (
+    key TEXT PRIMARY KEY,
+    genres TEXT NOT NULL
+  ) WITHOUT ROWID;
 `;
 
 const IDS_SCHEMA = `
@@ -289,15 +293,29 @@ export function applyDeltaFile(dataDir: string, mode: ApplyMode, deltaPath: stri
         const clearDocs = db.prepare(
           "DELETE FROM main.docs WHERE key IN (SELECT alias FROM delta.aliases WHERE rowid > ? AND rowid <= ?)",
         );
+        const clearGenres = db.prepare(
+          "DELETE FROM main.genres WHERE key IN (SELECT alias FROM delta.aliases WHERE rowid > ? AND rowid <= ?)",
+        );
         aliasesCount = runByRowid(db, "aliases", (lo, hi) => {
           clearDocs.run(lo, hi);
+          clearGenres.run(lo, hi);
+          stmt.run(lo, hi);
+        });
+      }
+
+      let genresCount = 0;
+      if (deltaTableExists(db, "genres")) {
+        const stmt = db.prepare(
+          "INSERT OR REPLACE INTO main.genres (key, genres) SELECT key, genres FROM delta.genres WHERE rowid > ? AND rowid <= ?",
+        );
+        genresCount = runByRowid(db, "genres", (lo, hi) => {
           stmt.run(lo, hi);
         });
       }
 
       db.exec("DETACH DATABASE delta");
       db.exec("PRAGMA wal_checkpoint(TRUNCATE)");
-      return { mode, upserts: docsCount, aliases: aliasesCount, meta: metaCount, deletes: 0 };
+      return { mode, upserts: docsCount, aliases: aliasesCount, meta: metaCount, genres: genresCount, deletes: 0 };
     } finally {
       db.close();
     }
@@ -322,6 +340,50 @@ export function applyDeltaFile(dataDir: string, mode: ApplyMode, deltaPath: stri
       `);
       const upserts = Number(db.prepare("SELECT count(*) AS n FROM shows").get()?.n);
       if (!upserts) throw new Error("Empty concert snapshot");
+      db.exec("COMMIT");
+      return { mode, upserts };
+    } finally {
+      db.close();
+    }
+  }
+
+  if (mode === "related") {
+    const db = openWritable(join(dataDir, "tracks.sqlite"));
+    try {
+      db.prepare("ATTACH DATABASE ? AS delta").run(deltaPath);
+      db.exec(`
+        BEGIN IMMEDIATE;
+        CREATE TABLE IF NOT EXISTS main.related (
+          recording BLOB PRIMARY KEY CHECK(length(recording) = 16),
+          matches BLOB NOT NULL CHECK(length(matches) BETWEEN 18 AND 540 AND length(matches) % 18 = 0)
+        ) WITHOUT ROWID;
+        DELETE FROM main.related;
+        INSERT INTO main.related SELECT recording, matches FROM delta.related;
+      `);
+      const upserts = Number(db.prepare("SELECT changes() AS n").get()?.n);
+      if (!upserts) throw new Error("Empty related recording snapshot");
+      db.exec("COMMIT");
+      return { mode, upserts };
+    } finally {
+      db.close();
+    }
+  }
+
+  if (mode === "audio") {
+    const db = openWritable(join(dataDir, "tracks.sqlite"));
+    try {
+      db.prepare("ATTACH DATABASE ? AS delta").run(deltaPath);
+      db.exec(`
+        BEGIN IMMEDIATE;
+        CREATE TABLE IF NOT EXISTS main.audio_hints (
+          recording BLOB PRIMARY KEY CHECK(length(recording) = 16),
+          features BLOB NOT NULL CHECK(length(features) = 11)
+        ) WITHOUT ROWID;
+        DELETE FROM main.audio_hints;
+        INSERT INTO main.audio_hints SELECT recording, features FROM delta.audio_hints;
+      `);
+      const upserts = Number(db.prepare("SELECT changes() AS n").get()?.n);
+      if (!upserts) throw new Error("Empty audio hints snapshot");
       db.exec("COMMIT");
       return { mode, upserts };
     } finally {
@@ -503,8 +565,8 @@ export function applyDeltaFile(dataDir: string, mode: ApplyMode, deltaPath: stri
 
 async function main() {
   const mode = process.argv[2] as ApplyMode | undefined;
-  if (!mode || !["docs", "artists", "albums", "tracks", "labels", "ids", "shows"].includes(mode)) {
-    throw new Error("Usage: node apply.ts <docs|artists|albums|tracks|labels|ids|shows> [--gzip] [delta-file]");
+  if (!mode || !["docs", "artists", "albums", "tracks", "labels", "ids", "related", "audio", "shows"].includes(mode)) {
+    throw new Error("Usage: node apply.ts <docs|artists|albums|tracks|labels|ids|related|audio|shows> [--gzip] [delta-file]");
   }
   const dataDir = process.env.DATA_DIR ?? "/data";
   const minFreeBytes = Number.parseInt(process.env.MIN_FREE_BYTES ?? String(DEFAULT_MIN_FREE_BYTES), 10);

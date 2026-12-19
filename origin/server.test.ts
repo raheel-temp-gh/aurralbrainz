@@ -66,6 +66,9 @@ function createTestEnv(rateLimitPerMin = 0) {
     "etag-status-1",
   );
   dd.prepare("INSERT INTO docs VALUES (?, ?, ?, ?)").run("v1/playlists", Buffer.from('{"playlists":[]}'), 0, "index");
+  dd.prepare("INSERT INTO docs VALUES (?, ?, ?, ?)").run("v1/editorial", Buffer.from('{"version":2,"playlists":[]}'), 0, "ed-index");
+  dd.prepare("INSERT INTO docs VALUES (?, ?, ?, ?)").run("v1/editorial-artists/aa", Buffer.from('{"artists":{}}'), 0, "ed-aa");
+  dd.prepare("INSERT INTO docs VALUES (?, ?, ?, ?)").run("v1/editorial/mood-chill/0", Buffer.from('{"version":"0abc","tracks":[]}'), 0, "ed-slot");
   dd.prepare("INSERT INTO aliases VALUES (?, ?)").run("v1/artist/old-a-1", "v1/artist/a-1");
   dd.close();
   applyDeltaFile(dir, "docs", docsDelta, 0);
@@ -206,6 +209,24 @@ function createTestEnv(rateLimitPerMin = 0) {
     Buffer.from("aaaaaaaa222233334444555555555555", "hex"),
     Buffer.from("bbbbbbbb222233334444555555555555", "hex"),
   );
+  idd.prepare("INSERT INTO upserts VALUES (?, ?, ?, ?)").run(
+    "spotify-album:6dVIqQ8qmQ5GBnJ9shOYGE",
+    null,
+    Buffer.from("aaaaaaaa222233334444555555555555", "hex"),
+    Buffer.from("bbbbbbbb222233334444555555555555", "hex"),
+  );
+  idd.prepare("INSERT INTO upserts VALUES (?, ?, ?, ?)").run(
+    "bandcamp-artist:radiohead",
+    null,
+    null,
+    Buffer.from("bbbbbbbb222233334444555555555555", "hex"),
+  );
+  idd.prepare("INSERT INTO upserts VALUES (?, ?, ?, ?)").run(
+    "youtube-track:dQw4w9WgXcQ",
+    Buffer.from("11111111222233334444555555555555", "hex"),
+    Buffer.from("aaaaaaaa222233334444555555555555", "hex"),
+    Buffer.from("bbbbbbbb222233334444555555555555", "hex"),
+  );
   idd.close();
   applyDeltaFile(dir, "ids", idsDelta, 0);
 
@@ -265,6 +286,16 @@ describe("aurral-data origin server", () => {
     assert.equal(playlists.headers.get("cache-control"), "public, max-age=3600, stale-while-revalidate=3600");
     assert.deepEqual(await playlists.json(), { playlists: [] });
 
+    const editorial = await fetch(`${baseUrl}/v1/editorial`);
+    assert.equal(editorial.headers.get("cache-control"), "public, max-age=3600, stale-while-revalidate=3600");
+    assert.deepEqual(await editorial.json(), { version: 2, playlists: [] });
+
+    const editorialArtists = await fetch(`${baseUrl}/v1/editorial-artists/aa`);
+    assert.equal(editorialArtists.headers.get("cache-control"), "public, max-age=3600, stale-while-revalidate=3600");
+
+    const editorialSlot = await fetch(`${baseUrl}/v1/editorial/mood-chill/0`);
+    assert.match(editorialSlot.headers.get("cache-control") ?? "", /max-age=86400/);
+
     const status = await fetch(`${baseUrl}/_meta/status.json`);
     assert.equal(status.status, 200);
     assert.equal(status.headers.get("cache-control"), "no-store");
@@ -293,11 +324,28 @@ describe("aurral-data origin server", () => {
     assert.equal(legacyJson[0]?.id, "a-1");
     assert.deepEqual(legacyJson[0]?.images, [{ kind: "Poster", url: "https://img/rh.jpg" }]);
 
-    const ids = await fetch(`${baseUrl}/v1/ids?keys=isrc:GBAYE9701371,bad-key`);
+    const ids = await fetch(
+      `${baseUrl}/v1/ids?keys=isrc:GBAYE9701371,spotify-album:6dVIqQ8qmQ5GBnJ9shOYGE,bandcamp-artist:radiohead,youtube-track:dQw4w9WgXcQ,bad-key`,
+    );
     assert.equal(ids.status, 200);
     assert.deepEqual(await ids.json(), {
       ids: {
+        "bandcamp-artist:radiohead": {
+          recordingId: null,
+          albumId: null,
+          artistId: "bbbbbbbb-2222-3333-4444-555555555555",
+        },
         "isrc:GBAYE9701371": {
+          recordingId: "11111111-2222-3333-4444-555555555555",
+          albumId: "aaaaaaaa-2222-3333-4444-555555555555",
+          artistId: "bbbbbbbb-2222-3333-4444-555555555555",
+        },
+        "spotify-album:6dVIqQ8qmQ5GBnJ9shOYGE": {
+          recordingId: null,
+          albumId: "aaaaaaaa-2222-3333-4444-555555555555",
+          artistId: "bbbbbbbb-2222-3333-4444-555555555555",
+        },
+        "youtube-track:dQw4w9WgXcQ": {
           recordingId: "11111111-2222-3333-4444-555555555555",
           albumId: "aaaaaaaa-2222-3333-4444-555555555555",
           artistId: "bbbbbbbb-2222-3333-4444-555555555555",
@@ -562,4 +610,152 @@ it("serves complete concert snapshots by artist or region, including across the 
   delta.close();
   applyDeltaFile(dir, "shows", path, 0);
   assert.deepEqual(await (await fetch(artist)).json(), { shows: [{ ...concert, id: "two" }] });
+});
+
+it("serves ranked related recordings against the current catalog and rejects empty snapshots", async () => {
+  const { dir, baseUrl } = await createTestEnv();
+  const recording = "11111111-2222-3333-4444-555555555555";
+  const url = `${baseUrl}/v1/recording/${recording}/similar`;
+  assert.equal((await fetch(url)).status, 404);
+  const tracks = new DatabaseSync(join(dir, "tracks.sqlite"));
+  const first = "ffffffff-ffff-ffff-ffff-ffffffffffff";
+  const last = "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb";
+  tracks.prepare("UPDATE tracks SET id = ? WHERE id = 'rec-1'").run(first);
+  tracks.prepare("UPDATE tracks SET id = ? WHERE id = 'rec-jp'").run(last);
+  tracks.close();
+  const path = join(dir, "related.sqlite");
+  const delta = new DatabaseSync(path);
+  delta.exec("CREATE TABLE related (recording BLOB PRIMARY KEY, matches BLOB)");
+  delta.prepare("INSERT INTO related VALUES (?, ?)").run(
+    Buffer.from(recording.replaceAll("-", ""), "hex"),
+    Buffer.from("ff".repeat(16) + "ffff" + "cc".repeat(16) + "aaaa" + "bb".repeat(16) + "5555", "hex"),
+  );
+  applyDeltaFile(dir, "related", path, 0);
+  delta.exec("DELETE FROM related");
+  delta.close();
+  assert.throws(() => applyDeltaFile(dir, "related", path, 0), /Empty/);
+  const response = await fetch(url);
+  assert.equal(response.status, 200);
+  assert.match(response.headers.get("cache-control") ?? "", /public/);
+  const { tracks: results } = await response.json();
+  assert.deepEqual(results.map((track: { recordingId: string }) => track.recordingId), [first, last]);
+  assert.deepEqual(results[0].genres, ["alternative rock"]);
+  assert.equal(results[0].title, "Paranoid Android");
+  assert.equal(results[0].score, 1);
+  assert.equal(results[1].score, 1 / 3);
+  assert.deepEqual(await (await fetch(url.replace(recording, last))).json(), { tracks: [] });
+});
+
+it("serves diffused audio hints by recording MBID and rejects empty snapshots", async () => {
+  const { dir, baseUrl } = await createTestEnv();
+  const rec = "11111111-2222-3333-4444-555555555555";
+  assert.deepEqual(await (await fetch(`${baseUrl}/v1/audio?ids=${rec}`)).json(), { audio: {} });
+
+  const path = join(dir, "audio.sqlite");
+  const delta = new DatabaseSync(path);
+  delta.exec("CREATE TABLE audio_hints (recording BLOB PRIMARY KEY, features BLOB NOT NULL)");
+  delta.prepare("INSERT INTO audio_hints VALUES (?, ?)").run(
+    Buffer.from(rec.replaceAll("-", ""), "hex"),
+    Buffer.from([204, 51, 102, 179, 153, 128, 77, 26, 230, 191, 255]),
+  );
+  applyDeltaFile(dir, "audio", path, 0);
+  delta.exec("DELETE FROM audio_hints");
+  delta.close();
+  assert.throws(() => applyDeltaFile(dir, "audio", path, 0), /Empty/);
+
+  const res = await fetch(`${baseUrl}/v1/audio?ids=${rec},not-a-uuid`);
+  assert.equal(res.status, 200);
+  assert.match(res.headers.get("cache-control") ?? "", /public/);
+  const body = (await res.json()) as { audio: Record<string, { energy: number; valence: number; instrumental: number; confidence: number }> };
+  const hint = body.audio[rec];
+  assert.ok(hint);
+  assert.equal(hint.energy, 60);
+  assert.equal(hint.valence, 64);
+  assert.ok(Math.abs(hint.instrumental - 0.902) < 0.01);
+  assert.equal(hint.confidence, 1);
+});
+
+it("serves batch /v1/genre-lookup from docs fallback and genres table with aliases and clean casing", async () => {
+  const { dir, baseUrl } = await createTestEnv(10);
+  const album1 = "11111111-1111-4111-8111-111111111111";
+  const albumEmpty = "22222222-2222-4222-8222-222222222222";
+  const albumAlias = "33333333-3333-4333-8333-333333333333";
+  const artist1 = "44444444-4444-4444-8444-444444444444";
+  const unknown = "99999999-9999-4999-8999-999999999999";
+
+  // Seed docs without a genres table yet (Day-0 fallback path).
+  const docsDelta = join(dir, "genre-docs.sqlite");
+  const dd = new DatabaseSync(docsDelta);
+  dd.exec(`
+    CREATE TABLE docs (key TEXT PRIMARY KEY, body BLOB NOT NULL, codec INTEGER NOT NULL, etag TEXT NOT NULL);
+    CREATE TABLE aliases (alias TEXT PRIMARY KEY, target TEXT NOT NULL);
+  `);
+  dd.prepare("INSERT INTO docs VALUES (?, ?, 0, 'e1')").run(
+    `v1/album/${album1}`,
+    Buffer.from(JSON.stringify({ id: album1, genres: ["rock", "Children'S Music", "edm", "kayōkyoku"] })),
+  );
+  dd.prepare("INSERT INTO docs VALUES (?, ?, 0, 'e2')").run(
+    `v1/album/${albumEmpty}`,
+    Buffer.from(JSON.stringify({ id: albumEmpty, genres: [] })),
+  );
+  dd.prepare("INSERT INTO docs VALUES (?, ?, 0, 'e3')").run(
+    `v1/artist/${artist1}`,
+    Buffer.from(JSON.stringify({ id: artist1, genres: ["uk garage", "r&b", "hi-nrg", "black 'n' roll"] })),
+  );
+  dd.prepare("INSERT INTO aliases VALUES (?, ?)").run(`v1/album/${albumAlias}`, `v1/album/${album1}`);
+  dd.close();
+  applyDeltaFile(dir, "docs", docsDelta, 0);
+
+  const emptyRes = await fetch(`${baseUrl}/v1/genre-lookup?albums=not-a-uuid`);
+  assert.equal(emptyRes.status, 200);
+  assert.equal(emptyRes.headers.get("cache-control"), "no-store");
+  assert.deepEqual(await emptyRes.json(), { albums: {}, artists: {} });
+
+  const fallbackRes = await fetch(
+    `${baseUrl}/v1/genre-lookup?albums=${album1},${albumEmpty},${albumAlias},${unknown}&artists=${artist1},${unknown}`,
+  );
+  assert.equal(fallbackRes.status, 200);
+  assert.match(fallbackRes.headers.get("cache-control") ?? "", /max-age=86400/);
+  assert.deepEqual(await fallbackRes.json(), {
+    albums: {
+      [album1]: ["Rock", "Children's Music", "EDM", "Kayōkyoku"],
+      [albumEmpty]: [],
+      [albumAlias]: ["Rock", "Children's Music", "EDM", "Kayōkyoku"],
+    },
+    artists: {
+      [artist1]: ["UK Garage", "R&B", "Hi-NRG", "Black 'n' Roll"],
+    },
+  });
+
+  // Now push a compact genres table delta and verify fast-path updates without rewriting full docs.
+  const genreDelta = join(dir, "genre-table.sqlite");
+  const gd = new DatabaseSync(genreDelta);
+  gd.exec("CREATE TABLE genres (key TEXT PRIMARY KEY, genres TEXT NOT NULL)");
+  gd.prepare("INSERT INTO genres VALUES (?, ?)").run(
+    `v1/album/${album1}`,
+    JSON.stringify(["Post-Punk", "Indie Rock"]),
+  );
+  gd.prepare("INSERT INTO genres VALUES (?, ?)").run(`v1/album/${albumEmpty}`, "[]");
+  gd.prepare("INSERT INTO genres VALUES (?, ?)").run(
+    `v1/artist/${artist1}`,
+    JSON.stringify(["AOR", "IDM", "Funk de BH"]),
+  );
+  gd.close();
+  const applied = applyDeltaFile(dir, "docs", genreDelta, 0);
+  assert.equal(applied.genres, 3);
+
+  const tableRes = await fetch(
+    `${baseUrl}/v1/genre-lookup?albums=${album1},${albumEmpty},${albumAlias},${unknown}&artists=${artist1}`,
+  );
+  assert.equal(tableRes.status, 200);
+  assert.deepEqual(await tableRes.json(), {
+    albums: {
+      [album1]: ["Post-Punk", "Indie Rock"],
+      [albumEmpty]: [],
+      [albumAlias]: ["Post-Punk", "Indie Rock"],
+    },
+    artists: {
+      [artist1]: ["AOR", "IDM", "Funk de BH"],
+    },
+  });
 });

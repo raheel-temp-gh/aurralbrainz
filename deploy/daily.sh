@@ -54,6 +54,8 @@ prepare_build() {
   "$PY" "$REPO/aurral_data/export.py" label since "$since" > exports/labels.jsonl
   STEP="ingest"
   "$PY" "$REPO/aurral_data/build.py" ingest exports/artists.jsonl exports/albums.jsonl exports/labels.jsonl
+  STEP="sync_genres"
+  "$PY" "$REPO/aurral_data/build.py" sync-genres
   STEP="wikidata_images"
   "$PY" "$REPO/aurral_data/wikidata_images.py"
   month=$(date -u +%Y-%m)
@@ -66,6 +68,8 @@ prepare_build() {
     similar_ran=1
   fi
   if [ "$(cat state/stats-month 2>/dev/null)" != "$month" ] || [ "$similar_ran" -eq 1 ]; then
+    STEP="canonical"
+    "$PY" "$REPO/aurral_data/canonical.py" sync || echo "Keeping previous canonical redirects" >&2
     STEP="stats"
     "$PY" "$REPO/aurral_data/build.py" stats "$LAB"
     touch state/stats-publish-pending
@@ -92,7 +96,7 @@ fi
 STEP="artists"
 UPLOAD_LIMIT=${ARTIST_UPLOAD_LIMIT:-${UPLOAD_LIMIT:-250000}} "$PY" "$REPO/aurral_data/build.py" artists
 STEP="genres"
-"$PY" "$REPO/aurral_data/build.py" genres
+"$PY" "$REPO/aurral_data/build.py" genres --reuse-exports
 STEP="fresh"
 "$PY" "$REPO/aurral_data/build.py" fresh
 STEP="pool_stats"
@@ -110,6 +114,15 @@ STEP="backup"
 echo "$watermark" > state/watermark.next
 mv state/watermark.next state/watermark
 rm -f state/stats-publish-pending
+
+if [ "$(cat state/related-month 2>/dev/null)" != "$month" ]; then
+  STEP="related"
+  if "$PY" "$REPO/aurral_data/related.py" sync; then
+    echo "$month" > state/related-month
+  else
+    echo "Keeping the previous related recordings until the next run" >&2
+  fi
+fi
 
 if [ -n "${TICKETMASTER_API_KEY:-}" ]; then
   STEP="shows"

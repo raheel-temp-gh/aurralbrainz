@@ -4,6 +4,8 @@ from zlib import crc32
 
 import duckdb
 
+from songs import NOISE_TITLE_PATTERN, VARIOUS_ARTISTS, song_key
+
 PLAYLIST_SIZE = 30
 TRACKS_PER_ARTIST = 8
 RELATED_GENRES = 4
@@ -13,25 +15,40 @@ SEASONAL_TAGS = {"christmas", "christmas-music", "holiday", "holiday-music", "ha
 def ranked_tracks(con: duckdb.DuckDBPyConnection, artists: set[str]) -> dict[str, dict]:
     if not artists:
         return {}
-    cursor = con.execute("""
+    cursor = con.execute(f"""
         WITH selected AS (
-            SELECT artist, from_json(tracks, '[{"recordingId":"VARCHAR","title":"VARCHAR",
-                    "albumId":"UUID","durationMs":"BIGINT","listeners":"BIGINT"}]') AS songs
+            SELECT artist, from_json(tracks, '[{{"recordingId":"VARCHAR","title":"VARCHAR",
+                    "albumId":"UUID","durationMs":"BIGINT","listeners":"BIGINT"}}]') AS songs
             FROM piece_tracks WHERE artist IN (SELECT unnest(?::UUID[]))
         ), ranked AS (
             SELECT artist, unnest(songs) AS track, generate_subscripts(songs, 1) AS rank FROM selected
+        ), original_years AS (
+            SELECT r.artist, {song_key("r.title")} AS song,
+                   min(try_cast(left(s.firstReleaseDate, 4) AS INTEGER)) AS first_year
+            FROM recordings r JOIN summaries s ON s.rg = r.rg
+            WHERE r.artist IN (SELECT unnest(?::UUID[]))
+              AND r.official AND NOT s.bootlegOnly
+              AND s.type IN ('Album', 'EP', 'Single') AND len(s.secondaryTypes) = 0
+              AND (s.artistId IS NULL OR s.artistId <> '{VARIOUS_ARTISTS}'::UUID)
+              AND s.firstReleaseDate IS NOT NULL AND s.firstReleaseDate <= current_date::VARCHAR
+              AND try_cast(left(s.firstReleaseDate, 4) AS INTEGER) BETWEEN 1900 AND year(current_date)
+            GROUP BY r.artist, song
         ), eligible AS (
-            SELECT artist, rank, struct_pack(
-                recordingId := track.recordingId, title := track.title, durationMs := track.durationMs,
+            SELECT r.artist, r.rank, struct_pack(
+                recordingId := r.track.recordingId, title := r.track.title, durationMs := r.track.durationMs,
                 albumId := s.rg::VARCHAR, albumTitle := s.title, cover := s.cover,
-                year := try_cast(left(s.firstReleaseDate, 4) AS INTEGER), listeners := coalesce(track.listeners, 0)
+                year := coalesce(oy.first_year, try_cast(left(s.firstReleaseDate, 4) AS INTEGER)),
+                listeners := coalesce(r.track.listeners, 0)
             ) AS song
-            FROM ranked JOIN summaries s ON s.rg = track.albumId
+            FROM ranked r JOIN summaries s ON s.rg = r.track.albumId
+            LEFT JOIN original_years oy ON oy.artist = r.artist AND oy.song = {song_key("r.track.title")}
             WHERE NOT s.bootlegOnly AND s.type IN ('Album', 'EP', 'Single') AND len(s.secondaryTypes) = 0
+              AND (s.artistId IS NULL OR s.artistId <> '{VARIOUS_ARTISTS}'::UUID)
               AND (len(s.releaseStatuses) = 0 OR list_contains(s.releaseStatuses, 'Official'))
               AND (s.firstReleaseDate IS NULL OR s.firstReleaseDate <= current_date::VARCHAR)
-              AND length(trim(s.title)) > 0 AND track.recordingId IS NOT NULL AND length(trim(track.title)) > 0
-              AND (track.durationMs IS NULL OR track.durationMs >= 60000)
+              AND length(trim(s.title)) > 0 AND r.track.recordingId IS NOT NULL AND length(trim(r.track.title)) > 0
+              AND NOT regexp_matches(r.track.title, ?, 'i')
+              AND (r.track.durationMs IS NULL OR r.track.durationMs >= 60000)
         ), spread AS (
             SELECT artist, rank, song,
                    row_number() OVER (PARTITION BY artist ORDER BY rank) AS position,
@@ -44,7 +61,7 @@ def ranked_tracks(con: duckdb.DuckDBPyConnection, artists: set[str]) -> dict[str
             SELECT artist, list(song ORDER BY rank) AS tracks FROM picks GROUP BY artist
         )
         SELECT artist::VARCHAR, coalesce(c.genres, []), tracks FROM grouped JOIN core c ON c.id = artist
-    """, [sorted(artists), TRACKS_PER_ARTIST])
+    """, [sorted(artists), sorted(artists), NOISE_TITLE_PATTERN, TRACKS_PER_ARTIST])
     result = {}
     while batch := cursor.fetchmany(1000):
         for artist, genres, tracks in batch:

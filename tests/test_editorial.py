@@ -49,6 +49,13 @@ class TimelyTest(unittest.TestCase):
         self.con.execute("COPY (SELECT * FROM read_parquet(?) WHERE day != DATE '2026-12-07') TO ? (FORMAT parquet)",
                          [str(reduced), str(self.recent / "gap.parquet")])
         reduced.unlink()
+        self.assertEqual(weekly_audience(self.con, self.recent, FRIDAY), FRIDAY - timedelta(days=1))
+        self.assertEqual(self.con.execute("SELECT * FROM audience").fetchall(), [(UUID(int=1), 10, 5)])
+        self.con.execute(
+            "COPY (SELECT * FROM read_parquet(?) WHERE day NOT IN (DATE '2026-12-07', DATE '2026-12-06', DATE '2026-12-05', DATE '2026-12-04')) TO ? (FORMAT parquet)",
+            [str(self.recent / "gap.parquet"), str(self.recent / "broken.parquet")],
+        )
+        (self.recent / "gap.parquet").unlink()
         self.assertIsNone(weekly_audience(self.con, self.recent, FRIDAY))
         self.assertEqual(self.con.execute("SELECT * FROM audience").fetchall(), [])
 
@@ -73,6 +80,18 @@ class TimelyTest(unittest.TestCase):
             UPDATE summaries SET secondaryTypes = ['Live'] WHERE rg = mb(95);
             UPDATE recordings SET durationMs = 30000 WHERE rg = mb(96);
             UPDATE summaries SET firstReleaseDate = '2026-11-13' WHERE rg = mb(97);
+            INSERT INTO core VALUES (mb(98), 'Remaster Band', ['Hard Rock'], 'https://image/98');
+            INSERT INTO artist_stats VALUES (mb(98), 100000);
+            INSERT INTO recording_stats VALUES (mb(98), 5000);
+            INSERT INTO recordings VALUES (mb(98), mb(98), mb(98), 'Classic Track (2026 Remaster)', true, 180000);
+            INSERT INTO summaries VALUES (mb(98), 'Classic Track (2026 Remaster)', NULL, 'Single', false, [], '2026-12-11');
+            INSERT INTO core VALUES (mb(99), 'Reissue Band', ['Hard Rock'], 'https://image/99');
+            INSERT INTO artist_stats VALUES (mb(99), 100000);
+            INSERT INTO recording_stats VALUES (mb(99), 5000), (mb(199), 5000);
+            INSERT INTO recordings VALUES (mb(99), mb(99), mb(99), 'Old Hit', true, 180000),
+                                          (mb(199), mb(199), mb(99), 'Old Hit', true, 180000);
+            INSERT INTO summaries VALUES (mb(99), 'New Collection', NULL, 'Album', false, [], '2026-12-11'),
+                                         (mb(199), 'Debut Album', NULL, 'Album', false, [], '1995-05-01');
             UPDATE artist_stats SET listeners = 100000 WHERE artist >= mb(91);
         """)
         pools = {"hard-rock": Genre("hard-rock", "Hard Rock", [], [], [], 1)}
@@ -170,9 +189,12 @@ class EditionTest(unittest.TestCase):
             "dream-pop": genre("dream-pop", artists[20:60]),
             "indie-pop": genre("indie-pop", artists[:10] + artists[40:]),
             "pop": genre("pop", artists[:10] + artists[40:]),
+            "synth-pop": genre("synth-pop", artists[:40]),
+            "new-wave": genre("new-wave", artists[20:60]),
+            "electronic": genre("electronic", artists[:10] + artists[40:]),
         }
         blends = list(crossovers(pools, FRIDAY))
-        self.assertEqual([e.name for e in blends], ["In a Haze"])
+        self.assertEqual([e.name for e in blends], ["In a Haze", "Neon Nights"])
         self.assertEqual(len(blends[0].tracks), 30)
         for song in blends[0].tracks:
             self.assertGreaterEqual(sum(song["artistId"] in {a["id"] for a in pools[key].artists}

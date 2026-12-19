@@ -500,9 +500,9 @@ def tracks_query(min_listeners: int, con: duckdb.DuckDBPyConnection | None = Non
             SELECT DISTINCT ON (id) id, name, json_extract(doc, '$.aliases') AS aliases FROM core
         )
         SELECT
-            t.recording::VARCHAR,
+            t.recording::VARCHAR AS recording,
             t.title,
-            t.artist::VARCHAR,
+            t.artist::VARCHAR AS artist,
             coalesce(c.name, ''),
             t.rg::VARCHAR,
             coalesce(s.title, ''),
